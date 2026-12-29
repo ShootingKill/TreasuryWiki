@@ -348,6 +348,64 @@ class EditorTests(unittest.TestCase):
             QTest.mouseClick(edit.viewport(), Qt.MouseButton.LeftButton, pos=pos)
         self.assertEqual(list(followed), [[ID]])
 
+    def test_page_zoom_scales_rendered_image_and_explicit_text(self):
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        image = QImage(50, 30, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        self.assertTrue(image.save(buf, "PNG"))
+        source = f"![a](asset:{ID})\n\n<!--wiki:pt=18-->Hi<!--/wiki-->"
+        self.w.load(source, {ID: bytes(buf.data())})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        viewer = Viewer()
+        viewer.resize(400, 240)
+        viewer.render(source, self.w.images)
+        viewer.show()
+        self.addCleanup(viewer.close)
+        for surface in (viewer, self.w.visual):
+            for steps, factor in ((0, 1), (10, 2), (-2, 0.8), (0, 1)):
+                surface.set_zoom(steps)
+                self.app.processEvents()
+                shot = surface.viewport().grab().toImage()
+                ratio = shot.devicePixelRatio()
+                width = sum(shot.pixelColor(x, int(18 * ratio)) == QColor("red")
+                            for x in range(shot.width()))
+                self.assertAlmostEqual(width / ratio, 50 * factor, delta=1)
+                text = surface.document().lastBlock().layout().lineAt(0).naturalTextWidth()
+                if steps == 0:
+                    baseline = text
+                self.assertAlmostEqual(text, baseline * factor, delta=3)
+        self.assertEqual(self.w.source(), source)
+
+    def test_click_zoomed_image_opens_independent_preview(self):
+        from PyQt6.QtWidgets import QGraphicsView
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        image = QImage(80, 50, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        self.assertTrue(image.save(buf, "PNG"))
+        self.w.images.reset({ID: bytes(buf.data())})
+        viewer = Viewer()
+        self.addCleanup(viewer.close)
+        viewer.render(f"![a](asset:{ID})", self.w.images)
+        viewer.set_zoom(10)
+        viewer.show()
+        self.app.processEvents()
+        QTest.mouseClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(200, 20))
+        self.assertIsNone(viewer.findChild(QGraphicsView))
+        QTest.mouseClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(120, 20))
+        view = viewer.findChild(QGraphicsView)
+        self.assertIsNotNone(view)
+        self.assertTrue(view.isVisible())
+        self.assertEqual(view.scene().items()[0].pixmap().size(), image.size())
+        buttons = {b.text(): b for b in view.window().findChildren(QPushButton)}
+        buttons["100%"].click()
+        buttons["+"].click()
+        self.assertGreater(view.transform().m11(), 1)
+        QTest.keyClick(view, Qt.Key.Key_Escape)
+        self.assertFalse(view.isVisible())
+        self.assertEqual(viewer.page_scale, 2)
+
     def test_images_are_memory_only(self):
         buf = QBuffer()
         buf.open(QIODevice.OpenModeFlag.WriteOnly)

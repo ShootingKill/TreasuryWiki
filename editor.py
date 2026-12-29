@@ -4,13 +4,13 @@ import re
 import unicodedata
 from functools import partial
 
-from PyQt6.QtCore import QObject, QPoint, QSignalBlocker, QSizeF, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QPointF, QSignalBlocker, QSizeF, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QContextMenuEvent, QDesktopServices, QImage, QPainter, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument,
+    QColor, QContextMenuEvent, QDesktopServices, QImage, QPainter, QPixmap, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument,
     QTextDocumentFragment, QTextFormat, QTextListFormat, QTextObjectInterface,
 )
 from PyQt6.QtWidgets import (
-    QColorDialog, QDialog, QFontComboBox, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
+    QColorDialog, QDialog, QFontComboBox, QGraphicsScene, QGraphicsView, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QToolButton,
     QTabBar, QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
@@ -140,12 +140,13 @@ class _Images(QObject, QTextObjectInterface):
 
     def intrinsicSize(self, doc, pos, fmt):
         image = self.image(fmt)
+        scale = doc.property("pageScale") or 1.0
         if image.isNull():
-            return QSizeF(140, 24)
+            return QSizeF(140, 24) * scale
         size = QSizeF(image.size())
         if size.width() > 640:
             size.scale(640, size.height(), Qt.AspectRatioMode.KeepAspectRatio)
-        return size
+        return size * scale
 
     def drawObject(self, painter, rect, doc, pos, fmt):
         image = self.image(fmt)
@@ -302,12 +303,28 @@ def _markdown(doc):
 class _Edit(QTextEdit):
     follow = pyqtSignal(str)
     extendMenu = pyqtSignal(QMenu)
+    zoomRequested = pyqtSignal(int)
 
     def __init__(self):
         super().__init__()
         self.setAcceptRichText(False)
         self.setAcceptDrops(False)
-        self.zoom_steps = 0
+        self.page_scale = 1.0
+        # Qt borrows this device for layout metrics; it must outlive the layout.
+        self._metrics = QImage(1, 1, QImage.Format.Format_RGB32)
+        self._wheel_delta = 0
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier and event.angleDelta().y():
+            self._wheel_delta += event.angleDelta().y()
+            steps = int(self._wheel_delta / 120)
+            if steps:
+                self._wheel_delta -= steps * 120
+                self.zoomRequested.emit(steps)
+            event.accept()
+        else:
+            self._wheel_delta = 0
+            super().wheelEvent(event)
 
     def paintEvent(self, event):
         # Draw behind the text so selections, explicit highlights and images stay intact.
@@ -335,15 +352,25 @@ class _Edit(QTextEdit):
         super().paintEvent(event)
 
     def set_zoom(self, steps):
+        self.page_scale = 1 + steps / 10
         with QSignalBlocker(self):
-            self.zoomIn(steps - self.zoom_steps)
-        self.zoom_steps = steps
+            self._scale_document(self.document())
+
+    def _scale_document(self, doc):
+        # Scale point sizes and spacing without changing text formats or undo history.
+        doc.setProperty("pageScale", self.page_scale)
+        self._metrics.setDotsPerMeterX(round(self.logicalDpiX() * self.page_scale / 0.0254))
+        self._metrics.setDotsPerMeterY(round(self.logicalDpiY() * self.page_scale / 0.0254))
+        doc.documentLayout().setPaintDevice(self._metrics if self.page_scale != 1 else None)
+        doc.markContentsDirty(0, doc.characterCount())
 
     def render(self, text, images):
+        self.images = images
         doc = _parse(text)
         doc.setParent(self)
         doc.setDefaultFont(self.font())
         doc.documentLayout().registerHandler(_IMAGE, images)
+        self._scale_document(doc)
         doc.setLayoutEnabled(True)
         self.blockSignals(True)
         self.setDocument(doc)
@@ -386,12 +413,60 @@ class _Edit(QTextEdit):
             QMessageBox.warning(self, "Web link", "Could not open the default browser.")
 
 
+class _ImagePreview(QDialog):
+    def __init__(self, parent, image):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("Image preview")
+        self.resize(900, 650)
+        layout = QVBoxLayout(self)
+        self.view = QGraphicsView()
+        scene = QGraphicsScene(self.view)
+        scene.addPixmap(QPixmap.fromImage(image))
+        self.view.setScene(scene)
+        self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.view.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        layout.addWidget(self.view)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        for label, callback in (("-", lambda: self.view.scale(0.8, 0.8)),
+                                ("+", lambda: self.view.scale(1.25, 1.25)),
+                                ("100%", self.view.resetTransform), ("Fit", self.fit),
+                                ("Close", self.close)):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            controls.addWidget(button)
+
+    def fit(self):
+        self.view.fitInView(self.view.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+
 class Viewer(_Edit):
     def __init__(self):
         super().__init__()
         self.setReadOnly(True)
         self.setFrameShape(QTextEdit.Shape.NoFrame)
         self.setPlaceholderText("This page is empty. Choose Edit to start writing.")
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if (event.button() != Qt.MouseButton.LeftButton or self.textCursor().hasSelection()
+                or self.anchorAt(event.position().toPoint())):
+            return
+        point = event.position() + QPointF(self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+        doc = self.document()
+        pos = doc.documentLayout().hitTest(point, Qt.HitTestAccuracy.ExactHit)
+        if pos < 0 or doc.characterAt(pos) != "\ufffc":
+            return
+        cursor = QTextCursor(doc)
+        cursor.setPosition(pos + 1)
+        fmt = cursor.charFormat()
+        if fmt.objectType() == _IMAGE:
+            image = self.images.image(fmt)
+            if not image.isNull():
+                preview = _ImagePreview(self, image)
+                preview.open()
+                preview.fit()
 
 
 class Editor(QWidget):

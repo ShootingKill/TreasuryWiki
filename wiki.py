@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
-    QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import appearance
@@ -257,6 +257,19 @@ class Wiki(QMainWindow):
             button.clicked.connect(partial(self.set_editing, editing))
             modes.addWidget(button)
         modes.addStretch()
+        self.zoom_out = QToolButton()
+        self.zoom_percent = QToolButton()
+        self.zoom_in = QToolButton()
+        for button, text, hint, delta in (
+            (self.zoom_out, "-", "Zoom out (Ctrl+-)", -1),
+            (self.zoom_percent, "100%", "Reset zoom to 100% (Ctrl+0)", 0),
+            (self.zoom_in, "+", "Zoom in (Ctrl++)", 1),
+        ):
+            button.setText(text)
+            button.setToolTip(hint)
+            button.setAccessibleName(hint)
+            button.clicked.connect(lambda checked=False, step=delta: self.zoom(step))
+            modes.addWidget(button)
         page.addLayout(modes)
         self.title = QLineEdit(placeholderText="Page title")
         self.title.setStyleSheet("font-size:22px;font-weight:600")
@@ -269,6 +282,7 @@ class Wiki(QMainWindow):
         self.viewer = Viewer()
         for surface in (self.viewer, self.editor.visual, self.editor.raw):
             surface.extendMenu.connect(self.page_menu)
+            surface.zoomRequested.connect(self.zoom)
         self.viewer.follow.connect(self.navigate)
         page.addWidget(self.viewer, 1)
         self.editor.changed.connect(self.modified)
@@ -573,6 +587,9 @@ class Wiki(QMainWindow):
         self.zoom_steps = min(20, max(-3, self.zoom_steps + delta)) if delta else 0
         for surface in (self.viewer, self.editor.raw, self.editor.visual):
             surface.set_zoom(self.zoom_steps)
+        self.zoom_percent.setText(f"{self.viewer.page_scale:.0%}")
+        self.zoom_out.setEnabled(self.zoom_steps > -3)
+        self.zoom_in.setEnabled(self.zoom_steps < 20)
 
     def set_editing(self, editing, checked=False):
         self.edit_button.setChecked(editing)

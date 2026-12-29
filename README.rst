@@ -86,7 +86,9 @@ In the Interface and Colour scheme lists, the accent bar marks the current choic
 
 Menus, pages and tags use a light tint under the pointer and a stronger tint for checked or selected items. Hovering over a checked menu command keeps its checkmark visible.
 
-Use Ctrl++ or Ctrl+= to zoom in, Ctrl+- to zoom out and Ctrl+0 to reset. Explicit font sizes and text colours on a page can override the reading defaults.
+Beside View and Edit, use - and + to zoom the page in 10% steps. Text and embedded images scale together in View and Visual without changing the saved page. Click the percentage to reset to 100%.
+
+You can also hold Ctrl and scroll over the page, or use Ctrl++ or Ctrl+= to zoom in, Ctrl+- to zoom out and Ctrl+0 to reset.
 
 Back up and restore
 -------------------

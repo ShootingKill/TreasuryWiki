@@ -37,6 +37,8 @@ For a website, select a phrase in one paragraph. Choose Web link (Ctrl+Shift+K) 
 
 For an image, first upload a PNG or JPEG with Library > Attach files. Return to Edit, place the cursor and choose Image (Ctrl+Shift+I). Select the uploaded image. Attaching a file alone does not put it in the page body.
 
+In View, click an embedded image to open a larger preview. Use + and - to zoom, drag to pan, choose 100% for the original size or Fit to see the whole image. Press Esc to close. Preview zoom does not change page zoom.
+
 If you see Image unavailable, check Browse files and insert the image again. The editor does not load remote images. HTML is shown as text and pasting inserts plain text.
 
 Insert, resize or delete a table

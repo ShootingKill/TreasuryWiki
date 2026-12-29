@@ -70,14 +70,40 @@ class DesktopTests(unittest.TestCase):
 
     def test_zoom_does_not_accumulate_or_change_draft(self):
         w = self.w
-        initial = w.viewer.document().defaultFont().pointSize()
-        w.zoom(2)
+        w.show()
+        self.app.processEvents()
+        initial = w.viewer.cursorRect().height()
+        w.zoom(10)
         for _ in range(2):
             w.edit_button.click()
             w.view_button.click()
-            self.assertEqual(w.viewer.document().defaultFont().pointSize(), initial + 2)
+            self.assertAlmostEqual(w.viewer.cursorRect().height(), initial * 2, delta=2)
         w.zoom(0)
-        self.assertEqual(w.viewer.document().defaultFont().pointSize(), initial)
+        self.assertEqual(w.viewer.cursorRect().height(), initial)
+        self.assertFalse(w.dirty)
+
+    def test_zoom_percentage_tracks_wheel_buttons_and_shortcuts(self):
+        from PyQt6.QtCore import QPoint, QPointF, Qt
+        from PyQt6.QtGui import QWheelEvent
+        from PyQt6.QtTest import QTest
+        w = self.w
+        w.show()
+        self.app.processEvents()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        for surface in (w.viewer, w.editor.visual, w.editor.raw):
+            event = QWheelEvent(QPointF(), QPointF(), QPoint(), QPoint(0, 120),
+                                Qt.MouseButton.NoButton, ctrl, Qt.ScrollPhase.NoScrollPhase, False)
+            self.app.sendEvent(surface.viewport(), event)
+            self.assertEqual(w.zoom_percent.text(), "110%")
+            for target in (w.viewer, w.editor.visual, w.editor.raw):
+                self.assertEqual(target.page_scale, 1.1)
+            w.zoom_percent.click()
+            self.assertEqual(w.zoom_percent.text(), "100%")
+        w.zoom_in.click()
+        QTest.keyClick(w.viewer, Qt.Key.Key_Minus, ctrl)
+        self.assertEqual(w.zoom_percent.text(), "100%")
+        w.zoom_out.click()
+        self.assertEqual(w.zoom_percent.text(), "90%")
         self.assertFalse(w.dirty)
 
     def test_open_widgets_change_theme_on_first_apply(self):
