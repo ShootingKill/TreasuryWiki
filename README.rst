@@ -18,7 +18,7 @@ Organize pages and tags
 
 Use Ctrl+N for a top-level page or Ctrl+Alt+N for a child of the current page. Expand a branch using its arrow. Ctrl+L focuses the tree; Enter opens a page.
 
-The selected row in Pages stays highlighted when you return to reading or editing. Its colour follows the theme accent.
+Selected rows in Pages, Matches and other lists stay highlighted when you move focus elsewhere. The highlight follows the theme accent and the text keeps the theme's text colour.
 
 To rename a page, choose Edit, change the title and save. In the next field, separate tags with commas. For example, "science, exam" adds two tags. Capitalization does not create a new tag.
 

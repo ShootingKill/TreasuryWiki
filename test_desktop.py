@@ -144,6 +144,40 @@ class DesktopTests(unittest.TestCase):
                     self.assertLessEqual(max(abs(a - b) for a, b in zip(bar.getRgb(), gutter.getRgb())), 1)
                     self.assertEqual(tree.palette().highlightedText().color(), tree.palette().text().color())
 
+    def test_search_and_related_rows_follow_theme_after_focus_change(self):
+        from PyQt6.QtCore import QSettings
+        import appearance
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        settings = QSettings(str(self.path.with_suffix(".ini")), QSettings.Format.IniFormat)
+        w = self.w
+        w.add_page("Child", f"[Parent](wiki:{self.root})", self.root)
+        w.navigate(self.root)
+        w.show()
+        w.query.setText("Parent")
+        w.search()
+        for listing in (w.results, w.related):
+            listing.setFocus()
+            listing.setCurrentRow(0)
+        w.query.setFocus()
+        with patch.object(appearance, "preferences", return_value=settings):
+            for interface in ("Classic", "Soft"):
+                settings.setValue("interface", interface)
+                for mode in ("Dark", "Light", "Paper"):
+                    settings.setValue("mode", mode)
+                    appearance.apply()
+                    self.app.processEvents()
+                    for listing in (w.results, w.related):
+                        with self.subTest(interface=interface, mode=mode, listing=listing):
+                            row = listing.visualItemRect(listing.item(0)).intersected(listing.viewport().rect())
+                            image = listing.viewport().grab().toImage()
+                            scale = image.devicePixelRatio()
+                            background = image.pixelColor(int((row.left() + 1) * scale),
+                                                          int(row.center().y() * scale))
+                            self.assertEqual(background, w.filters.palette().highlight().color())
+                            self.assertEqual(listing.palette().highlightedText().color(),
+                                             self.app.palette().text().color())
+
     def test_dark_tag_highlights_survive_focus_change(self):
         from PyQt6.QtCore import QSettings, Qt
         from PyQt6.QtTest import QTest

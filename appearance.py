@@ -67,7 +67,7 @@ def apply():
         QMenu {{ background-color: palette(base); color: palette(text); }}
         QMenu::item {{ padding: 4px 28px; border: 1px solid transparent; }}
         QMenu::item:selected:enabled, QMenuBar::item:selected,
-        QTreeWidget#pageTree::item:hover:!selected, QListWidget#tagFilters::item:hover:!selected {{
+        QTreeWidget::item:hover:!selected, QListWidget::item:hover:!selected {{
             background-color: {hover};
             color: palette(text);
         }}
@@ -79,12 +79,12 @@ def apply():
             background-color: palette(highlight);
             color: palette(highlighted-text);
         }}
-        QTreeWidget#pageTree, QListWidget#tagFilters {{
+        QTreeWidget, QListWidget {{
             show-decoration-selected: 1;
             selection-background-color: {selection};
             selection-color: palette(text);
         }}
-        QTreeWidget#pageTree::item:selected, QListWidget#tagFilters::item:selected {{
+        QTreeWidget::item:selected, QListWidget::item:selected {{
             background-color: {selection};
             color: palette(text);
             border-radius: 0;
