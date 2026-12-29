@@ -4,13 +4,13 @@ import re
 import unicodedata
 from functools import partial
 
-from PyQt6.QtCore import QObject, QSignalBlocker, QSizeF, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QSignalBlocker, QSizeF, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QContextMenuEvent, QImage, QTextCharFormat, QTextCursor, QTextDocument,
+    QColor, QContextMenuEvent, QDesktopServices, QImage, QPainter, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument,
     QTextDocumentFragment, QTextFormat, QTextListFormat, QTextObjectInterface,
 )
 from PyQt6.QtWidgets import (
-    QColorDialog, QDialog, QFontComboBox, QGridLayout, QHBoxLayout, QLabel,
+    QColorDialog, QDialog, QFontComboBox, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QToolButton,
     QTabBar, QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
@@ -25,7 +25,17 @@ _ALIGN = {"Left": Qt.AlignmentFlag.AlignLeft, "Center": Qt.AlignmentFlag.AlignHC
           "Right": Qt.AlignmentFlag.AlignRight}
 _VERTICAL = QTextCharFormat.VerticalAlignment
 _SCRIPT = {"Superscript": _VERTICAL.AlignSuperScript, "Subscript": _VERTICAL.AlignSubScript}
-_STYLE = re.compile(r"<!--wiki:(?!align=)([a-zA-Z0-9=;]{1,1024})-->(.*?)<!--/wiki-->")
+_STYLE = re.compile(r"<!--wiki:(?!align=|indent=)([a-zA-Z0-9=;]{1,1024})-->(.*?)<!--/wiki-->")
+
+
+def _quote_format(level):
+    fmt = QTextBlockFormat()
+    fmt.setProperty(_PROP.BlockQuoteLevel, level)
+    fmt.setLeftMargin(24 * level)
+    fmt.setRightMargin(12 if level else 0)
+    fmt.setTopMargin(14 if level else 6)
+    fmt.setBottomMargin(14 if level else 6)
+    return fmt
 
 
 def _style_format(properties):
@@ -95,13 +105,16 @@ def _restore_styles(block):
         cursor.setPosition(offsets[match.start(2)])
         cursor.setPosition(offsets[match.start()], keep)
         cursor.removeSelectedText()
-    alignment = re.match(r"<!--wiki:align=(Center|Right)-->", text)
-    if alignment:
+    prefix = re.match(r"(?:<!--wiki:indent=([1-8])-->)?(?:<!--wiki:align=(Center|Right)-->)?", text)
+    if prefix and prefix.end():
         cursor.setPosition(start)
-        cursor.setPosition(start + alignment.end(), keep)
+        cursor.setPosition(start + prefix.end(), keep)
         cursor.removeSelectedText()
         fmt = cursor.blockFormat()
-        fmt.setAlignment(_ALIGN[alignment[1]])
+        if prefix[1]:
+            fmt.setIndent(int(prefix[1]))
+        if prefix[2]:
+            fmt.setAlignment(_ALIGN[prefix[2]])
         cursor.setBlockFormat(fmt)
 
 
@@ -154,6 +167,14 @@ def _runs(block):
         it += 1
 
 
+def _web_url(address: str) -> QUrl | None:
+    url = QUrl(address, QUrl.ParsingMode.StrictMode)
+    if (url.isValid() and url.scheme() in ("http", "https") and url.host()
+            and "@" not in url.authority() and "\\" not in address):
+        return url
+    return None
+
+
 def _parse(text):
     # Never lay out an untrusted native image, even in an insertion fragment.
     doc = _Document()
@@ -162,11 +183,22 @@ def _parse(text):
     block = doc.begin()
     replacements = []
     while block.isValid():
+        level = block.blockFormat().intProperty(_PROP.BlockQuoteLevel)
+        if level:
+            QTextCursor(block).mergeBlockFormat(_quote_format(level))
         for run in _runs(block):
             fmt = run.charFormat()
             if fmt.isImageFormat():
                 fmt.setObjectType(_IMAGE)
                 replacements.append((run.position(), run.length(), fmt))
+            elif fmt.anchorHref().lower().startswith(("http://", "https://")):
+                # Qt's GitHub dialect also creates anchors for bare addresses.
+                href = fmt.anchorHref()
+                if href in (run.text(), "http://" + run.text()) and f"[{run.text()}]({href})" not in text:
+                    fmt.setAnchor(False)
+                    fmt.clearProperty(_PROP.AnchorHref)
+                    fmt.clearForeground()
+                    replacements.append((run.position(), run.length(), fmt))
         block = block.next()
     cursor = QTextCursor(doc)
     for pos, length, fmt in replacements:
@@ -189,6 +221,8 @@ def _escape(text):
 
 def _inline(block, header=False):
     parts = []
+    if block.blockFormat().indent():
+        parts.append(f"<!--wiki:indent={block.blockFormat().indent()}-->")
     for name in ("Center", "Right"):
         if block.blockFormat().alignment() & _ALIGN[name]:
             parts.append(f"<!--wiki:align={name}-->")
@@ -275,6 +309,31 @@ class _Edit(QTextEdit):
         self.setAcceptDrops(False)
         self.zoom_steps = 0
 
+    def paintEvent(self, event):
+        # Draw behind the text so selections, explicit highlights and images stay intact.
+        painter = QPainter(self.viewport())
+        accent = self.palette().highlight().color()
+        shade = QColor(accent)
+        shade.setAlpha(32)
+        layout = self.document().documentLayout()
+        block = self.cursorForPosition(QPoint(0, 0)).block()
+        scroll = self.verticalScrollBar().value()
+        while block.isValid():
+            rect = layout.blockBoundingRect(block).translated(0, -scroll).toRect()
+            if rect.top() > self.viewport().height():
+                break
+            fmt = block.blockFormat()
+            if fmt.intProperty(_PROP.BlockQuoteLevel):
+                rect.setLeft(int(fmt.leftMargin() + fmt.indent() * self.document().indentWidth()) - 16)
+                rect.setRight(self.viewport().width() - 6)
+                rect.adjust(0, -4, 0, 4)
+                painter.fillRect(rect, shade)
+                rect.setWidth(4)
+                painter.fillRect(rect, accent)
+            block = block.next()
+        painter.end()
+        super().paintEvent(event)
+
     def set_zoom(self, steps):
         with QSignalBlocker(self):
             self.zoomIn(steps - self.zoom_steps)
@@ -308,9 +367,23 @@ class _Edit(QTextEdit):
     def mouseReleaseEvent(self, event):
         href = self.anchorAt(event.position().toPoint())
         super().mouseReleaseEvent(event)
+        if not href or event.button() != Qt.MouseButton.LeftButton or self.textCursor().hasSelection():
+            return
         match = re.fullmatch("wiki:" + _ID, href)
-        if match and event.button() == Qt.MouseButton.LeftButton and not self.textCursor().hasSelection():
+        if match:
             self.follow.emit(match[1])
+            return
+        url = _web_url(href)
+        if url is None:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Open web link")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText("Open this address in your default browser?\n\n" + bytes(url.toEncoded()).decode("ascii"))
+        box.setStandardButtons(QMessageBox.StandardButton.Open | QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if box.exec() == QMessageBox.StandardButton.Open and not QDesktopServices.openUrl(url):
+            QMessageBox.warning(self, "Web link", "Could not open the default browser.")
 
 
 class Viewer(_Edit):
@@ -354,9 +427,11 @@ class Editor(QWidget):
             ("Heading 3", "H3", "Ctrl+3"),
             ("Bold", "B", "Ctrl+B"), ("Italic", "I", "Ctrl+I"),
             ("Strike", "S", "Ctrl+Shift+X"), ("Code", "</>", "Ctrl+`"),
+            ("Outdent", "←|", "Ctrl+["), ("Indent", "|→", "Ctrl+]"),
             ("Shortcuts", "? Help", "F1"),
             ("Bullets", "• List", "Ctrl+Shift+8"), ("Numbered", "1. List", "Ctrl+Shift+7"),
             ("Quote", "❝ Quote", "Ctrl+Shift+Q"), ("Link", "Link", "Ctrl+K"),
+            ("Web link", "Web link", "Ctrl+Shift+K"),
             ("Image", "Image", "Ctrl+Shift+I"), ("Table", "▦ Table", "Ctrl+Shift+T"),
             ("Symbols", "Ω Symbols", "Ctrl+M"),
         ):
@@ -437,12 +512,14 @@ class Editor(QWidget):
             formatting.addAction(commands[name])
         if visual:
             formatting.addActions(list(self.style_actions.values()))
+            formatting.addAction(commands["Outdent"])
+            formatting.addAction(commands["Indent"])
             menu.addMenu(self.style_menus["Align"])
         formatting.addSeparator()
         for name in ("Heading", "Heading 2", "Heading 3", "Bullets", "Numbered", "Quote"):
             formatting.addAction(commands[name])
         insert = menu.addMenu("Insert")
-        for name in ("Link", "Image", "Symbols"):
+        for name in ("Link", "Web link", "Image", "Symbols"):
             insert.addAction(commands[name])
         if not in_table:
             insert.addAction(commands["Table"])
@@ -715,6 +792,9 @@ class Editor(QWidget):
         self.toolbar.setEnabled(mode != self.PREVIEW)
         self.insert_bar.setEnabled(mode != self.PREVIEW)
         self.styles.setVisible(mode == self.VISUAL)
+        for action in self.toolbar.actions():
+            if action.text() in ("Indent", "Outdent"):
+                action.setVisible(mode == self.VISUAL)
         self.find_bar.setEnabled(mode != self.PREVIEW)
         self._count()
         self._sync_toggles()
@@ -782,6 +862,28 @@ class Editor(QWidget):
             self.stack.currentWidget().insertPlainText(chr(code))
         self.stack.currentWidget().setFocus()
 
+    def _web_link(self):
+        label = self.selected()
+        if not label.strip() or any(char in label for char in "\n\ufffc\ufdd0\ufdd1"):
+            QMessageBox.information(self, "Web link", "Select text within one paragraph first.")
+            return
+        address, ok = QInputDialog.getText(self, "Web link", "Website address (https:// or http://)")
+        if not ok:
+            return
+        url = _web_url(address.strip())
+        if url is None:
+            QMessageBox.warning(self, "Web link", "Enter a valid HTTP or HTTPS address without login details.")
+            return
+        href = bytes(url.toEncoded()).decode("ascii").replace("(", "%28").replace(")", "%29")
+        if self.tabs.currentIndex() == self.MARKDOWN:
+            self.raw.insertPlainText(f"[{label}]({href})")
+        else:
+            fmt = QTextCharFormat()
+            fmt.setAnchor(True)
+            fmt.setAnchorHref(href)
+            fmt.setForeground(self.visual.palette().link())
+            self.visual.textCursor().mergeCharFormat(fmt)
+
     def _action(self, name, checked=False):
         if self.tabs.currentIndex() == self.PREVIEW:
             return
@@ -794,6 +896,8 @@ class Editor(QWidget):
                 a.toolTip() for a in self.actions()))
         elif name == "Link":
             self.pickLink.emit()
+        elif name == "Web link":
+            self._web_link()
         elif name == "Image":
             self.pickImage.emit()
         elif name == "Undo":
@@ -873,11 +977,19 @@ class Editor(QWidget):
             fmt.setProperty(_PROP.FontSizeAdjustment, 4 - level if level else 0)
             cursor.mergeCharFormat(fmt)
         elif name == "Quote":
-            block = cursor.blockFormat()
-            level = int(not block.intProperty(_PROP.BlockQuoteLevel))
-            block.setProperty(_PROP.BlockQuoteLevel, level)
-            block.setLeftMargin(level * 40)
-            cursor.setBlockFormat(block)
+            level = int(not cursor.blockFormat().intProperty(_PROP.BlockQuoteLevel))
+            cursor.mergeBlockFormat(_quote_format(level))
+        elif name in ("Indent", "Outdent"):
+            step = 1 if name == "Indent" else -1
+            block = cursor.document().findBlock(cursor.selectionStart())
+            end = max(cursor.selectionStart(), cursor.selectionEnd() - 1)
+            while block.isValid() and block.position() <= end:
+                paragraph = block.blockFormat()
+                depth = paragraph.indent() + step
+                if 0 <= depth <= 8:
+                    paragraph.setIndent(depth)
+                    QTextCursor(block).setBlockFormat(paragraph)
+                block = block.next()
         else:
             if name == "Bold":
                 fmt.setFontWeight(400 if current.fontWeight() >= 700 else 700)

@@ -4,6 +4,9 @@ An offline-first Windows desktop wiki with linked pages, a visual editor,
 Markdown source, revision history, local document search and optional AI,
 scholarly search and Google Drive sync.
 
+Learning how the software works? Start with the [programmer's workbook](./LEARNING.md)
+to trace a save, build a two-page wiki and practice extending it.
+
 ## Install on Windows
 
 **Current status:** Run from source for now. The installer recipe is included,

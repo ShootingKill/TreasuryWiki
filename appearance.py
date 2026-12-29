@@ -1,9 +1,9 @@
 """Device-local appearance preferences; never written into a wiki."""
-from PyQt6.QtCore import QSettings
+from PyQt6.QtCore import QSettings, QSize, Qt
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QMessageBox, QPushButton,
+    QListView, QMessageBox, QPushButton, QStyle, QStyledItemDelegate,
 )
 
 
@@ -48,18 +48,58 @@ def preferences():
     return QSettings("PersonalWiki", "Appearance")
 
 
+def _tint(palette: QPalette, weight: float) -> QColor:
+    base = palette.base().color()
+    accent = palette.highlight().color()
+    channels = zip(base.getRgbF()[:3], accent.getRgbF()[:3])
+    return QColor.fromRgbF(*((1 - weight) * bg + weight * fg for bg, fg in channels))
+
+
 def apply():
     settings = preferences()
+    # Qt resolves palette(...) when it styles existing widgets.
+    QApplication.setPalette(_palette(settings))
     app = QApplication.instance()
     if isinstance(app, QApplication):
-        app.setStyleSheet((SOFT if settings.value("interface") == "Soft" else "") + TOGGLES)
+        palette = app.palette()
+        hover, selection = _tint(palette, 0.16).name(), _tint(palette, 0.40).name()
+        navigation = f"""
+        QMenu {{ background-color: palette(base); color: palette(text); }}
+        QMenu::item {{ padding: 4px 28px; border: 1px solid transparent; }}
+        QMenu::item:selected:enabled, QMenuBar::item:selected,
+        QTreeWidget#pageTree::item:hover:!selected, QListWidget#tagFilters::item:hover:!selected {{
+            background-color: {hover};
+            color: palette(text);
+        }}
+        QMenu::item:checked:enabled {{
+            background-color: {selection};
+            color: palette(text);
+        }}
+        QMenu::item:checked:selected:enabled, QMenuBar::item:pressed {{
+            background-color: palette(highlight);
+            color: palette(highlighted-text);
+        }}
+        QTreeWidget#pageTree, QListWidget#tagFilters {{
+            show-decoration-selected: 1;
+            selection-background-color: {selection};
+            selection-color: palette(text);
+        }}
+        QTreeWidget#pageTree::item:selected, QListWidget#tagFilters::item:selected {{
+            background-color: {selection};
+            color: palette(text);
+            border-radius: 0;
+        }}
+        """
+        app.setStyleSheet((SOFT if settings.value("interface") == "Soft" else "") + TOGGLES + navigation)
+
+
+def _palette(settings: QSettings) -> QPalette:
     mode = settings.value("mode", "System")
     if mode == "System":
-        QApplication.setPalette(QApplication.style().standardPalette())
-        return
+        return QApplication.style().standardPalette()
     colors = (settings.value("custom") if mode == "Custom" else PRESETS[mode])
     window, page, text, accent = map(QColor, colors)
-    palette = QPalette()
+    palette = QApplication.style().standardPalette()
     for color, roles in (
         (window, (ROLE.Window, ROLE.Button, ROLE.AlternateBase)),
         (page, (ROLE.Base, ROLE.ToolTipBase)),
@@ -74,7 +114,33 @@ def apply():
     palette.setColor(ROLE.PlaceholderText, hint)
     for role in (ROLE.ButtonText, ROLE.WindowText, ROLE.Text):
         palette.setColor(QPalette.ColorGroup.Disabled, role, hint)
-    QApplication.setPalette(palette)
+    return palette
+
+
+class _AppearanceOption(QStyledItemDelegate):
+    def __init__(self, combo: QComboBox):
+        super().__init__(combo)
+        self.combo = combo
+
+    def sizeHint(self, option, index):
+        return super().sizeHint(option, index) + QSize(16, 8)
+
+    def paint(self, painter, option, index):
+        # Qt moves the popup selection on hover, before the choice is committed.
+        current = index.row() == self.combo.currentIndex()
+        active = bool(option.state & QStyle.StateFlag.State_Selected)
+        palette = option.palette
+        background = _tint(palette, 0.40 if current else 0.16) if current or active else palette.base().color()
+        painter.save()
+        painter.fillRect(option.rect, background)
+        if current:
+            bar = option.rect.adjusted(0, 2, 0, -2)
+            bar.setWidth(4)
+            painter.fillRect(bar, palette.highlight())
+        painter.setPen(palette.text().color())
+        painter.drawText(option.rect.adjusted(10, 0, -4, 0),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, index.data())
+        painter.restore()
 
 
 class Appearance(QDialog):
@@ -87,6 +153,9 @@ class Appearance(QDialog):
         settings = preferences()
         self.interface = QComboBox()
         self.interface.addItems(["Classic", "Soft"])
+        for combo in (self.interface, self.mode):
+            combo.setView(QListView(combo))
+            combo.setItemDelegate(_AppearanceOption(combo))
         self.interface.setCurrentText(settings.value("interface", "Classic"))
         form.addRow("Interface", self.interface)
         self.mode.setCurrentText(settings.value("mode", "System"))

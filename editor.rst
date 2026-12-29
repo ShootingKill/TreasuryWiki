@@ -21,14 +21,23 @@ To align text, click its paragraph and choose Align > Left, Center or Right. An 
 
 When editing Markdown, leave the wiki style comments in place to preserve extra formatting. Other readers may ignore these styles. If a font looks different on another PC, check whether it is installed there.
 
+Quote or indent a paragraph
+---------------------------
+
+Choose Quote (Ctrl+Shift+Q) for quoted material. In Visual and View, a coloured bar, subtle shading and extra spacing distinguish the quotation. In Markdown it starts with >. Choose Quote again in Visual to remove it.
+
+For an ordinary paragraph, use Indent (Ctrl+]) or Outdent (Ctrl+[) in Visual. These commands also appear under right-click > Format. Select several paragraphs to adjust them together. Indentation is independent of Quote and uses wiki style comments rather than Markdown code blocks.
+
 Insert links and images
 -----------------------
 
 For a page link, select the words to display, press Ctrl+K and choose an existing page. Without a selection, the page title becomes the label. Follow the link in View or Visual. The list below a page shows backlinks and broken links.
 
+For a website, select a phrase in one paragraph. Choose Web link (Ctrl+Shift+K) or right-click > Insert > Web link. Enter a full HTTPS or HTTP address. Click the linked words in View or Visual, check the destination and choose Open to launch your browser. Pasting an address alone leaves it as text.
+
 For an image, first upload a PNG or JPEG with Library > Attach files. Return to Edit, place the cursor and choose Image (Ctrl+Shift+I). Select the uploaded image. Attaching a file alone does not put it in the page body.
 
-If you see Image unavailable, check Browse files and insert the image again. The editor does not load remote images or open external links. HTML is shown as text and pasting inserts plain text.
+If you see Image unavailable, check Browse files and insert the image again. The editor does not load remote images. HTML is shown as text and pasting inserts plain text.
 
 Insert, resize or delete a table
 --------------------------------

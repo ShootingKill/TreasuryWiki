@@ -80,6 +80,180 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(w.viewer.document().defaultFont().pointSize(), initial)
         self.assertFalse(w.dirty)
 
+    def test_open_widgets_change_theme_on_first_apply(self):
+        from PyQt6.QtCore import QSettings
+        import appearance
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        path = str(self.path.with_suffix(".ini"))
+        self.w.show()
+        self.w.edit_button.click()
+        self.w.editor.visual.insertPlainText("Unsaved draft")
+        with patch.object(appearance, "preferences", side_effect=lambda: QSettings(path, QSettings.Format.IniFormat)):
+            for interface in ("Classic", "Soft"):
+                for mode in ("Light", "Dark", "Light"):
+                    with self.subTest(interface=interface, mode=mode):
+                        dialog = appearance.Appearance(self.w)
+                        dialog.interface.setCurrentText(interface)
+                        dialog.mode.setCurrentText(mode)
+                        dialog.save()
+                        self.app.processEvents()
+                        window, page, text, accent = appearance.PRESETS[mode]
+                        self.assertEqual(self.w.query.palette().text().color().name(), text)
+                        self.assertEqual(self.w.view_button.palette().button().color().name(), window)
+                        for viewport in (self.w.tree.viewport(), self.w.editor.visual.viewport()):
+                            image = viewport.grab().toImage()
+                            self.assertEqual(image.pixelColor(image.rect().center()).name(), page)
+                        button = self.w.edit_button.grab().toImage()
+                        self.assertEqual(button.pixelColor(10, button.height() // 2).name(), accent)
+        self.assertTrue(self.w.dirty)
+        self.assertEqual(self.w.editor.source(), "Unsaved draft")
+
+    def test_dark_tree_keeps_selected_row_highlight_after_click(self):
+        from PyQt6.QtCore import QSettings, Qt
+        from PyQt6.QtTest import QTest
+        import appearance
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        settings = QSettings(str(self.path.with_suffix(".ini")), QSettings.Format.IniFormat)
+        settings.setValue("mode", "Dark")
+        w = self.w
+        w.add_page("Child", "", self.root)
+        child = w.current
+        w.show()
+        tree = w.tree
+        for interface in ("Classic", "Soft"):
+            with self.subTest(interface=interface), patch.object(appearance, "preferences", return_value=settings):
+                settings.setValue("interface", interface)
+                appearance.apply()
+                w.navigate(self.root)
+                self.app.processEvents()
+                rect = tree.visualItemRect(w.nodes[child])
+                QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+                self.assertEqual(w.current, child)
+                for focus in (tree, w.viewer):
+                    focus.setFocus()
+                    self.app.processEvents()
+                    image = tree.viewport().grab().toImage()
+                    scale = image.devicePixelRatio()
+                    y = int(rect.center().y() * scale)
+                    bar = image.pixelColor(int((rect.right() - 8) * scale), y)
+                    self.assertNotEqual(bar, tree.palette().base().color())
+                    # Fusion's focus overlay can round a colour channel by one.
+                    gutter = image.pixelColor(int(3 * scale), y)
+                    self.assertLessEqual(max(abs(a - b) for a, b in zip(bar.getRgb(), gutter.getRgb())), 1)
+                    self.assertEqual(tree.palette().highlightedText().color(), tree.palette().text().color())
+
+    def test_dark_tag_highlights_survive_focus_change(self):
+        from PyQt6.QtCore import QSettings, Qt
+        from PyQt6.QtTest import QTest
+        import appearance
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        settings = QSettings(str(self.path.with_suffix(".ini")), QSettings.Format.IniFormat)
+        settings.setValue("mode", "Dark")
+        tags = self.w.filters
+        tags.addItems(["science", "exam", "notes"])
+        self.w.show()
+        for interface in ("Classic", "Soft"):
+            with self.subTest(interface=interface), patch.object(appearance, "preferences", return_value=settings):
+                settings.setValue("interface", interface)
+                appearance.apply()
+                self.app.processEvents()
+                tags.clearSelection()
+                rows = [tags.visualItemRect(tags.item(i)) for i in range(3)]
+                for row in rows[:2]:
+                    QTest.mouseClick(tags.viewport(), Qt.MouseButton.LeftButton, pos=row.center())
+                self.w.query.setFocus()
+                self.app.processEvents()
+                image = tags.viewport().grab().toImage()
+                scale = image.devicePixelRatio()
+                colors = [image.pixelColor(int((r.right() - 8) * scale), int(r.center().y() * scale))
+                          for r in rows]
+                self.assertEqual(colors[0], colors[1])
+                self.assertNotEqual(colors[0], colors[2])
+                self.assertEqual(tags.palette().highlightedText().color(), tags.palette().text().color())
+
+    def test_menu_hover_and_checked_backgrounds_are_distinct(self):
+        from PyQt6.QtCore import QPoint, QSettings
+        import appearance
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        settings = QSettings(str(self.path.with_suffix(".ini")), QSettings.Format.IniFormat)
+        menu = self.w.menuBar().actions()[0].menu()
+        self.addCleanup(menu.close)
+        checked = self.w.actions_by_name["Autosave"]
+        checked.setChecked(True)
+        normal, hovered = menu.actions()[:2]
+
+        def background(action):
+            image = menu.grab().toImage()
+            rect = menu.actionGeometry(action)
+            scale = image.devicePixelRatio()
+            return image.pixelColor(int((rect.right() - 10) * scale), int(rect.center().y() * scale)).name()
+
+        for interface in ("Classic", "Soft"):
+            for mode in ("Light", "Dark"):
+                with self.subTest(interface=interface, mode=mode), patch.object(
+                        appearance, "preferences", return_value=settings):
+                    settings.setValue("mode", mode)
+                    settings.setValue("interface", interface)
+                    appearance.apply()
+                    menu.popup(QPoint(30, 30))
+                    self.app.processEvents()
+                    menu.setActiveAction(hovered)
+                    colors = {background(action) for action in (normal, hovered, checked)}
+                    menu.setActiveAction(checked)
+                    colors.add(background(checked))
+                    self.assertEqual(len(colors), 4)
+                    for first in colors:
+                        for second in colors - {first}:
+                            rgb1 = appearance.QColor(first).getRgb()
+                            rgb2 = appearance.QColor(second).getRgb()
+                            self.assertGreaterEqual(max(abs(a - b) for a, b in zip(rgb1, rgb2)), 24)
+                    menu.close()
+
+    def test_appearance_dropdowns_keep_current_choice_visible_on_hover(self):
+        from PyQt6.QtCore import QSettings, Qt
+        from PyQt6.QtTest import QTest
+        import appearance
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        settings = QSettings(str(self.path.with_suffix(".ini")), QSettings.Format.IniFormat)
+        for interface in ("Classic", "Soft"):
+            for mode in ("Dark", "Light"):
+                with self.subTest(interface=interface, mode=mode), patch.object(
+                        appearance, "preferences", return_value=settings):
+                    settings.setValue("interface", interface)
+                    settings.setValue("mode", mode)
+                    appearance.apply()
+                    dialog = appearance.Appearance(self.w)
+                    dialog.show()
+                    self.app.processEvents()
+                    for combo in (dialog.interface, dialog.mode):
+                        combo.showPopup()
+                        self.app.processEvents()
+                        view = combo.view()
+                        current = combo.currentIndex()
+                        target = 0 if current else 1
+                        rows = [view.visualRect(combo.model().index(i, 0)) for i in range(combo.count())]
+                        QTest.mouseMove(view.viewport(), rows[current].center())
+                        QTest.mouseMove(view.viewport(), rows[target].center())
+                        self.app.processEvents()
+                        image = view.viewport().grab().toImage()
+                        scale = image.devicePixelRatio()
+
+                        def colour(row, x):
+                            return image.pixelColor(int(x * scale), int(rows[row].center().y() * scale))
+
+                        self.assertEqual(combo.currentIndex(), current)
+                        self.assertEqual(colour(current, 2), self.app.palette().highlight().color())
+                        self.assertNotEqual(colour(current, 7), colour(target, 7))
+                        self.assertNotEqual(colour(target, 7), self.app.palette().base().color())
+                        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=rows[target].center())
+                        self.assertEqual(combo.currentIndex(), target)
+                    dialog.reject()
+
     def test_theme_is_local_and_persistent(self):
         from PyQt6.QtCore import QSettings
         from PyQt6.QtGui import QPalette

@@ -77,6 +77,47 @@ class EditorTests(unittest.TestCase):
                     self.w.tabs.setCurrentIndex(Editor.MARKDOWN)
                     self.assertEqual(self.w.raw.toPlainText(), result)
 
+    def test_quote_paint_uses_theme_in_editor_and_viewer(self):
+        self.w.load("> passage", {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        viewer = Viewer()
+        self.addCleanup(viewer.close)
+        viewer.render(self.w.source(), self.w.images)
+        viewer.show()
+        for surface in (self.w.visual, viewer):
+            for accent in ("#235fc0", "#86b8ff"):
+                palette = surface.palette()
+                palette.setColor(palette.ColorRole.Highlight, QColor(accent))
+                surface.setPalette(palette)
+                shot = surface.viewport().grab().toImage()
+                scale = shot.devicePixelRatio()
+                y = int(surface.cursorRect().center().y() * scale)
+                self.assertEqual(shot.pixelColor(int(9 * scale), y), QColor(accent))
+                self.assertNotEqual(shot.pixelColor(int(16 * scale), y), palette.base().color())
+        self.assertEqual(self.w.source(), "> passage")
+
+    def test_indentation_survives_quote_toggle_and_reopen(self):
+        editor = self.w
+        editor.load("one\n\ntwo", {})
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        editor.visual.selectAll()
+        editor._action("Indent")
+        editor._action("Quote")
+        saved = editor.source()
+        self.assertEqual(saved.count("> "), 2)
+        editor.load(saved, {})
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        self.dialog.assert_not_called()
+        editor.visual.selectAll()
+        editor._action("Quote")
+        self.assertNotIn(">", editor.visual.toPlainText())
+        self.assertFalse(editor.source().startswith(">"))
+        self.assertEqual(editor.visual.document().lastBlock().blockFormat().indent(), 1)
+        editor._action("Outdent")
+        self.assertEqual(editor.source(), "one\n\ntwo")
+        editor.visual.undo()
+        self.assertEqual(editor.visual.document().firstBlock().blockFormat().indent(), 1)
+
     def test_symbol_shortcut(self):
         def pick():
             dialog = QApplication.activeModalWidget()
@@ -254,6 +295,45 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(self.w.source(), f"[go](wiki:{ID})")
         self.w._action("Redo")
         self.assertIn("![alt]", self.w.source())
+
+    def test_web_link_selection_round_trip_and_confirmed_click(self):
+        url = "https://example.org/path?a=1&b=2"
+        for mode in (Editor.VISUAL, Editor.MARKDOWN):
+            self.w.load("Read more", {})
+            self.w.tabs.setCurrentIndex(mode)
+            edit = self.w.stack.currentWidget()
+            edit.selectAll()
+            with patch("editor.QInputDialog.getText", return_value=(url, True)):
+                self.w._action("Web link")
+            self.assertEqual(self.w.source(), f"[Read more]({url})")
+            self.w.load(self.w.source(), {})
+            self.w.tabs.setCurrentIndex(Editor.PREVIEW)
+            self.app.processEvents()
+            view = self.w.visual
+            pos = view.cursorRect().center() + QPoint(2, 0)
+            self.assertEqual(view.anchorAt(pos), url)
+            with patch("editor.QDesktopServices.openUrl") as launch:
+                self.dialog.return_value = QMessageBox.StandardButton.Cancel
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+                launch.assert_not_called()
+                self.dialog.return_value = QMessageBox.StandardButton.Open
+                QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0].toString(), url)
+
+    def test_plain_address_and_blocked_links_do_not_launch(self):
+        self.dialog.return_value = QMessageBox.StandardButton.Open
+        with patch("editor.QDesktopServices.openUrl") as launch:
+            for text in ("https://example.org", "[file](file:///blocked)",
+                         "[login](https://user@example.org)", "[bad](javascript:alert)"):
+                self.w.load(text, {})
+                self.w.tabs.setCurrentIndex(Editor.PREVIEW)
+                self.app.processEvents()
+                edit = self.w.visual
+                pos = edit.cursorRect().center() + QPoint(2, 0)
+                QTest.mouseClick(edit.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+            self.dialog.assert_not_called()
+            launch.assert_not_called()
 
     def test_click_only_exact_page_links(self):
         followed = QSignalSpy(self.w.follow)

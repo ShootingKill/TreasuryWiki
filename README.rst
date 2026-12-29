@@ -18,6 +18,8 @@ Organize pages and tags
 
 Use Ctrl+N for a top-level page or Ctrl+Alt+N for a child of the current page. Expand a branch using its arrow. Ctrl+L focuses the tree; Enter opens a page.
 
+The selected row in Pages stays highlighted when you return to reading or editing. Its colour follows the theme accent.
+
 To rename a page, choose Edit, change the title and save. In the next field, separate tags with commas. For example, "science, exam" adds two tags. Capitalization does not create a new tag.
 
 Right-click a page and choose Move. Select a new parent or Root. Its children move with it. Links still work after a move or rename, but their displayed labels do not change automatically.
@@ -49,7 +51,7 @@ Search pages and files
 
 Press Ctrl+F in the wiki. Enter part of a title or phrase and press Enter. Search checks saved page titles and Markdown, file names and indexed text. It ignores capitalization.
 
-Select a branch to include that page and its descendants. Choose several tags to require all of them. Leave the search text empty to list pages matching your filters. Choose Clear to reset.
+Select a branch to include that page and its descendants. Click tags to require all of them. Each selected tag stays highlighted when you move focus away. Click a tag again to deselect it. Leave the search text empty to list pages matching your filters. Choose Clear to reset.
 
 Double-click a match or press Enter. For a file, choose Open extracted text if available, or Save a copy. To replace words on one page instead, use Ctrl+Alt+F in Edit.
 
@@ -77,6 +79,12 @@ Change appearance and zoom
 --------------------------
 
 Choose View > Appearance. Classic uses compact controls. Soft adds rounded controls and spacing. Choose System, Light, Dark or Paper. To customize a preset, choose a non-System scheme and click a colour. Choose OK to save on this device.
+
+The new scheme applies to open controls immediately. Text colours and highlights you chose for page content stay as you set them.
+
+In the Interface and Colour scheme lists, the accent bar marks the current choice. A lighter tint follows the pointer or arrow keys. Click an option or press Enter to choose it.
+
+Menus, pages and tags use a light tint under the pointer and a stronger tint for checked or selected items. Hovering over a checked menu command keeps its checkmark visible.
 
 Use Ctrl++ or Ctrl+= to zoom in, Ctrl+- to zoom out and Ctrl+0 to reset. Explicit font sizes and text colours on a page can override the reading defaults.
 
