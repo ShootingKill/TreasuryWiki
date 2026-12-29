@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.wiki
+*.zip
+client_secret*.json
+.build-tools/
+build/
+dist/
+wiki-drive-client.json

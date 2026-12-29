@@ -1,0 +1,544 @@
+document:
+  title: "Domain-Agnostic Wiki Application"
+  version: "4.0"
+  status: "Proposed"
+  implementation_language: "Python"
+  specification_consumer: "AI implementation agent"
+  intended_users:
+    - "People organizing knowledge on any subject"
+    - "Students and researchers"
+    - "Writers and other knowledge creators"
+  purpose: >
+    Define the goals, behavior, and acceptance criteria for a desktop wiki
+    application without prescribing implementation tools or architecture.
+
+product:
+  vision: >
+    Create a personal wiki that combines Wikipedia-style linked pages and
+    navigation with flexible editing, comprehensive search, document
+    management, optional AI assistance, scholarly research, and
+    synchronization across a user's devices.
+
+  principles:
+    - "Support knowledge on any subject."
+    - "Make core features usable offline."
+    - "Give users control over their content and editing experience."
+    - "Make common formatting accessible without Markdown knowledge."
+    - "Allow users to edit Markdown directly when they prefer."
+    - "Do not silently discard content or conflicting changes."
+    - "Make external sharing and AI use transparent and user-controlled."
+    - "Keep research sources traceable."
+    - "Use portable, documented content formats."
+
+priorities:
+  must: "Required for the initial release."
+  should: "Important for the initial release; document any omission."
+  later: "Future capability, not required for the initial release."
+
+scope:
+  initial_release:
+    - "Single-user knowledge bases usable across multiple devices."
+    - "Page creation, hierarchy, links, tags, and revision history."
+    - "Markdown and WYSIWYG editing."
+    - "Formatting controls and keyboard shortcuts."
+    - "Document and file uploads."
+    - "Search across pages and, where supported, uploaded documents."
+    - "Import, export, and backup."
+    - "Direct Google Drive synchronization."
+    - "Optional AI summarization and questions about selected content."
+    - "Scholarly searches across multiple configurable providers."
+  future:
+    - "Multi-user collaboration and permissions."
+    - "Real-time collaborative editing."
+    - "Additional synchronization providers."
+    - "Mobile applications."
+    - "Semantic search."
+    - "OCR for scanned documents and images."
+    - "Plugins or extensions."
+    - "AI agents that perform actions after explicit user approval."
+
+platform:
+  primary: "Windows"
+  portability_goal: >
+    Avoid unnecessary operating-system-specific dependencies and support
+    macOS and Linux where practical.
+  acceptance:
+    - "The initial release can be installed and used on supported Windows versions."
+    - "Documentation identifies tested operating systems and versions."
+    - "Users do not need to install or administer a separate database server."
+
+functional_requirements:
+  knowledge_bases:
+    - id: "KB-001"
+      priority: "must"
+      requirement: "Users can create, open, and name a knowledge base."
+      acceptance:
+        - "Users can choose where a knowledge base is stored locally."
+        - "Saved content remains available after restarting the application."
+        - "The application clearly identifies the currently open knowledge base."
+
+    - id: "KB-002"
+      priority: "must"
+      requirement: "Users can use core knowledge-base functions offline."
+      acceptance:
+        - "Users can read, create, edit, and search locally available pages without internet access."
+        - "An unavailable external service does not make local content inaccessible."
+
+  pages:
+    - id: "PAGE-001"
+      priority: "must"
+      requirement: "Users can create, rename, edit, and delete pages."
+      acceptance:
+        - "New pages appear in navigation."
+        - "Deleting a page requires confirmation."
+        - "When deleting a page with children, the user can cancel or explicitly delete the subtree."
+
+    - id: "PAGE-002"
+      priority: "must"
+      requirement: "Users can link pages and view backlinks."
+      acceptance:
+        - "Users can select an existing page when creating an internal link."
+        - "Renaming or moving a page does not break links to it."
+        - "A page shows which other pages link to it."
+        - "Links to deleted pages are visibly identified as broken."
+
+    - id: "PAGE-003"
+      priority: "must"
+      requirement: "Users can inspect and restore page revisions."
+      acceptance:
+        - "Saved changes create recoverable revisions."
+        - "Restoring a revision preserves the current version in revision history."
+
+    - id: "PAGE-004"
+      priority: "must"
+      requirement: "Users can configure revision-history retention."
+      acceptance:
+        - "Users can choose a finite retention period or limit."
+        - "Users can choose unlimited retention."
+        - "The application explains the storage implications."
+        - "Reducing retention requires confirmation before existing revisions are removed."
+
+  organization:
+    - id: "ORG-001"
+      priority: "must"
+      requirement: "Users can organize pages in a hierarchical tree."
+      acceptance:
+        - "Users can expand and collapse branches."
+        - "Users can move pages beneath another page or to the root."
+        - "Moving a page preserves its descendants."
+        - "The application prevents circular hierarchies."
+
+    - id: "ORG-002"
+      priority: "must"
+      requirement: "Users can add, remove, browse, and filter by tags."
+      acceptance:
+        - "A page can have multiple tags."
+        - "Tags differing only in letter case do not become separate tags."
+        - "Users can browse pages associated with a tag."
+
+  editing:
+    - id: "EDIT-001"
+      priority: "must"
+      requirement: "Offer both Markdown source editing and WYSIWYG editing."
+      acceptance:
+        - "Users can choose either editing mode."
+        - "The active editing mode is clearly indicated."
+        - "Users can switch modes without losing saved or unsaved content."
+        - "Both modes support the application's documented formatting features."
+
+    - id: "EDIT-002"
+      priority: "must"
+      requirement: "Provide visual formatting controls and keyboard shortcuts."
+      acceptance:
+        - "Users can apply common formatting without knowing Markdown."
+        - "Controls cover headings, bold, italic, lists, links, blockquotes, code, tables, and images."
+        - "Common actions, including bold, italic, links, undo, and redo, have keyboard shortcuts."
+        - "Shortcuts are discoverable through menus or help."
+
+    - id: "EDIT-003"
+      priority: "must"
+      requirement: "Preserve content and formatting across editing and preview modes."
+      acceptance:
+        - "Supported Markdown formatting is represented in WYSIWYG and preview modes."
+        - "Formatting applied in WYSIWYG mode is preserved in the page's portable source."
+        - "Unsupported content is identified before a conversion that could change it."
+        - "The user can cancel a potentially lossy conversion."
+        - "Applying formatting to selected text preserves the selected text."
+
+    - id: "EDIT-004"
+      priority: "must"
+      requirement: "Protect unsaved work."
+      acceptance:
+        - "The application indicates when a page has unsaved changes."
+        - "Leaving a modified page prompts the user to save or discard changes."
+        - "A failed save leaves the user's edits available for retry."
+
+  files_and_documents:
+    - id: "FILE-001"
+      priority: "must"
+      requirement: "Users can add documents and other files directly from their device."
+      acceptance:
+        - "Users can select one or multiple files through a file picker."
+        - "Users can attach files to pages or add them to a research library."
+        - "Failures and applicable file-size limits are reported clearly."
+
+    - id: "FILE-002"
+      priority: "must"
+      requirement: "Support common document and image attachments."
+      acceptance:
+        - "Users can store PDF, DOCX, TXT, Markdown, PNG, and JPEG files."
+        - "Original files are preserved unchanged."
+        - "Users can open or save a copy of an attachment."
+        - "Supported images can be displayed within a page."
+        - "Missing attachments are reported clearly."
+
+    - id: "FILE-003"
+      priority: "must"
+      requirement: "Store uploaded files safely without accidental overwrites."
+      acceptance:
+        - "Files with identical names do not silently overwrite each other."
+        - "Unsafe filenames or paths cannot cause writes outside the intended storage location."
+        - "The application checks file size and supported handling before processing."
+
+    - id: "FILE-004"
+      priority: "should"
+      requirement: "Support drag-and-drop file upload."
+
+    - id: "FILE-005"
+      priority: "should"
+      requirement: "Make text from supported documents searchable and available for optional AI assistance."
+      acceptance:
+        - "Text extraction does not modify the original document."
+        - "Users can choose whether extracted text is indexed."
+        - "The application identifies documents it cannot extract text from."
+        - "Document content is not sent to an AI provider without explicit user action and confirmation."
+
+  search:
+    - id: "SEARCH-001"
+      priority: "must"
+      requirement: "Provide full-text search across page titles and content."
+      acceptance:
+        - "Results show the page title and a matching snippet where available."
+        - "Saved changes appear in subsequent search results."
+        - "Deleted pages no longer appear in results."
+        - "An empty query does not cause an error."
+
+    - id: "SEARCH-002"
+      priority: "must"
+      requirement: "Support tag and hierarchy filters."
+      acceptance:
+        - "Selecting multiple tags returns pages containing all selected tags."
+        - "A subtree filter includes the selected page and its descendants."
+        - "Users can clear filters without restarting the application."
+
+    - id: "SEARCH-003"
+      priority: "should"
+      requirement: "Include extracted document text in search when the user enables indexing."
+      acceptance:
+        - "Results identify matches originating from an attachment."
+        - "Users can open the relevant attachment from a result."
+
+    - id: "SEARCH-004"
+      priority: "must"
+      requirement: "Search data can be rebuilt if it becomes unavailable or inconsistent."
+
+  import_export_and_backup:
+    - id: "IO-001"
+      priority: "must"
+      requirement: "Export a complete knowledge base in documented, portable formats."
+      acceptance:
+        - "Export includes pages, attachments, hierarchy, tags, and research records."
+        - "Export reports missing files and write failures."
+        - "Users can read exported page content outside the application."
+
+    - id: "IO-002"
+      priority: "must"
+      requirement: "Import an application export into a new knowledge base."
+      acceptance:
+        - "A round trip preserves pages, hierarchy, tags, attachments, and internal links."
+        - "Malformed data and unsafe paths are rejected."
+        - "Import errors are reported without silently discarding existing content."
+
+    - id: "IO-003"
+      priority: "should"
+      requirement: "Allow import of individual Markdown files and supported documents."
+
+    - id: "IO-004"
+      priority: "must"
+      requirement: "Provide a backup or export option independent of synchronization."
+
+  ai:
+    - id: "AI-001"
+      priority: "must"
+      requirement: "Allow an optional configured AI provider to summarize selected page content."
+      acceptance:
+        - "The user initiates the request and can review what content will be sent."
+        - "The summary is presented as a draft."
+        - "The application does not add the summary to a page without approval."
+        - "A provider error does not cause page content to be lost."
+
+    - id: "AI-002"
+      priority: "should"
+      requirement: "Allow questions about explicitly selected pages or documents."
+      acceptance:
+        - "The response identifies the selected content used."
+        - "Users can review the answer before inserting it into a page."
+        - "The application does not claim content was consulted if it was not supplied to the AI."
+
+    - id: "AI-003"
+      priority: "must"
+      requirement: "Allow AI providers to be changed or extended."
+      acceptance:
+        - "Core wiki functions work without an AI provider."
+        - "The application does not require a specific AI provider."
+        - "Gemini can be considered as an optional integration."
+
+  research:
+    provider_scope: >
+      Support multiple scholarly metadata providers and make the set of
+      supported providers extensible. "All options" means users are not
+      restricted by design to one provider; it does not imply that every
+      existing or future service must be integrated at launch.
+
+    - id: "RES-001"
+      priority: "must"
+      requirement: "Search scholarly metadata from multiple configurable providers."
+      acceptance:
+        - "The initial release supports at least two providers."
+        - "Users can enable, disable, and configure available providers."
+        - "A search can query one or more enabled providers."
+        - "Results identify the provider or providers supplying each record."
+        - "A failure from one provider does not discard other providers' results."
+        - "Provider access requirements and known limits are documented."
+
+    - id: "RES-002"
+      priority: "should"
+      requirement: "Identify or group equivalent research records from different providers."
+      acceptance:
+        - "Grouped records retain their source attribution."
+        - "Uncertain matches are not silently treated as verified duplicates."
+
+    - id: "RES-003"
+      priority: "must"
+      requirement: "Allow users to organize uploaded research documents."
+      acceptance:
+        - "A document can be added to a research library or associated with a research record."
+        - "A document can also be attached to a wiki page."
+        - "Users can add or correct metadata."
+        - "Uploaded documents are not assumed to be publicly available or verified."
+
+    - id: "RES-004"
+      priority: "should"
+      requirement: "Allow users to review and add references to pages."
+      acceptance:
+        - "Users can preview a citation before inserting it."
+        - "A citation includes a DOI or source URL when available."
+        - "A citation alone is not presented as proof that an AI-generated claim is correct."
+
+    - id: "RES-005"
+      priority: "must"
+      requirement: "Do not fabricate sources or metadata."
+      acceptance:
+        - "Metadata is attributed to a provider or identified as user-entered."
+        - "Missing information is shown as unavailable."
+        - "AI-proposed citations not independently retrieved are labeled unverified."
+
+  synchronization:
+    - id: "SYNC-001"
+      priority: "must"
+      requirement: "Include direct Google Drive synchronization in the initial release."
+      acceptance:
+        - "The user explicitly authorizes the application before synchronization."
+        - "The application explains what will be synchronized."
+        - "The application reports authorization, network, storage, and quota errors."
+        - "Users can disconnect the integration and access their local content."
+
+    - id: "SYNC-002"
+      priority: "must"
+      requirement: "Synchronize a single user's knowledge base across devices."
+      acceptance:
+        - "Pages, hierarchy, links, tags, revisions, research records, and attachments are preserved."
+        - "Renaming or moving a page does not break its links."
+        - "Deletions propagate without silently restoring deleted content."
+
+    - id: "SYNC-003"
+      priority: "must"
+      requirement: "Support offline changes and synchronization after reconnection."
+      acceptance:
+        - "Users can edit locally while offline."
+        - "Pending changes are visible."
+        - "Network failures do not discard local changes."
+
+    - id: "SYNC-004"
+      priority: "must"
+      requirement: "Detect conflicts and preserve conflicting content."
+      acceptance:
+        - "Concurrent changes to the same page are detected before either version is overwritten."
+        - "Users can compare conflicting versions and keep one or create a merged version."
+        - "Both versions are preserved when a safe merge is not possible."
+        - "Conflicts involving hierarchy, metadata, and attachments are reported rather than silently discarded."
+
+    - id: "SYNC-005"
+      priority: "must"
+      requirement: "Show synchronization status and allow retry."
+      acceptance:
+        - "The UI distinguishes pending, syncing, synchronized, and error states."
+        - "Users can retry a failed sync."
+        - "The application does not report completion until it can verify the relevant sync operation."
+
+    - id: "SYNC-006"
+      priority: "should"
+      requirement: "Allow a knowledge base to be used in a user-managed synced folder."
+      acceptance:
+        - "Users are warned about the limitations of external sync applications."
+        - "The application does not claim to know provider sync status when it cannot verify it."
+        - "Detected conflict files are reported without silently overwriting content."
+
+    - id: "SYNC-007"
+      priority: "must"
+      requirement: "Permit future synchronization providers without requiring changes to user content."
+
+  collaboration:
+    - id: "COLLAB-001"
+      priority: "later"
+      requirement: "Allow a knowledge base to be shared with other users."
+
+    - id: "COLLAB-002"
+      priority: "later"
+      requirement: "Provide access roles and permissions before enabling shared editing."
+
+    - id: "COLLAB-003"
+      priority: "later"
+      requirement: "Preserve revision history and conflict handling during collaboration."
+
+non_functional_requirements:
+  privacy:
+    - id: "PRIV-001"
+      priority: "must"
+      requirement: >
+        Do not send page or document content to an external service without
+        a user-initiated action and confirmation. For synchronization, consent
+        is given when the user enables and configures the provider.
+
+    - id: "PRIV-002"
+      priority: "must"
+      requirement: "Do not include page content or credentials in ordinary application logs."
+
+    - id: "PRIV-003"
+      priority: "must"
+      requirement: "Keep credentials out of the knowledge base and protect them from unauthorized access."
+
+    - id: "PRIV-004"
+      priority: "should"
+      requirement: "Offer optional encryption for the local knowledge base."
+      acceptance:
+        - "Basic application use does not require encryption."
+        - "Users are informed what encryption protects and what it does not."
+        - "Users are warned about recovery limitations if credentials are lost."
+        - "Enabling or disabling encryption does not silently lose content."
+
+  security:
+    - id: "SEC-001"
+      priority: "must"
+      requirement: "Treat imported files, page content, remote files, and research results as untrusted."
+
+    - id: "SEC-002"
+      priority: "must"
+      requirement: "Content inside pages, documents, or research results cannot authorize actions, disclose secrets, or modify pages."
+
+    - id: "SEC-003"
+      priority: "must"
+      requirement: "Do not execute scripts or active content embedded in page previews or AI responses."
+
+    - id: "SEC-004"
+      priority: "must"
+      requirement: "Validate imported paths and prevent writes outside intended storage locations."
+
+    - id: "SEC-005"
+      priority: "must"
+      requirement: "Do not synchronize credentials or temporary application data."
+
+  reliability:
+    - id: "REL-001"
+      priority: "must"
+      requirement: "Report storage, network, and synchronization errors in a recoverable, user-readable way."
+
+    - id: "REL-002"
+      priority: "must"
+      requirement: "Preserve existing user content when a save, import, upload, or sync operation fails."
+
+    - id: "REL-003"
+      priority: "must"
+      requirement: "Protect user data during application and knowledge-base format upgrades."
+
+  usability:
+    - id: "USE-001"
+      priority: "must"
+      requirement: "Provide keyboard-accessible navigation and common editing shortcuts."
+
+    - id: "USE-002"
+      priority: "must"
+      requirement: "Clearly distinguish saved content, unsaved changes, and AI-generated drafts."
+
+    - id: "USE-003"
+      priority: "must"
+      requirement: "Clearly show synchronization status and unresolved conflicts."
+
+    - id: "USE-004"
+      priority: "must"
+      requirement: "Make essential formatting accessible without requiring Markdown knowledge."
+
+  performance:
+    - id: "PERF-001"
+      priority: "must"
+      requirement: "Keep the interface responsive during search, uploads, imports, exports, AI requests, and synchronization."
+
+    - id: "PERF-002"
+      priority: "should"
+      requirement: "Show progress or status for operations that may take noticeable time."
+
+acceptance_testing:
+  content_and_navigation:
+    - "Create a knowledge base covering several unrelated subjects."
+    - "Create nested pages, tags, internal links, and backlinks."
+    - "Rename and move a page and verify its links still work."
+    - "Delete a page and verify confirmation, search behavior, and broken-link reporting."
+    - "Restore a revision and verify the current version remains recoverable."
+
+  editing:
+    - "Create formatted content in Markdown and inspect it in WYSIWYG mode."
+    - "Create formatted content in WYSIWYG mode and inspect its Markdown source."
+    - "Switch modes with unsaved changes and verify no content is lost."
+    - "Test visual controls and keyboard shortcuts."
+    - "Verify potentially unsupported formatting is reported before a lossy conversion."
+
+  files_and_research:
+    - "Upload multiple documents and images, including files with duplicate names."
+    - "Attach a document to a page and associate it with a research record."
+    - "Search extracted document text where supported."
+    - "Search at least two scholarly providers and test a partial provider failure."
+    - "Verify source attribution and review a citation before insertion."
+
+  ai:
+    - "Request a summary and verify that it remains a draft until approved."
+    - "Verify selected document content is not sent without user confirmation."
+    - "Verify the wiki remains usable when an AI provider is unavailable."
+
+  synchronization:
+    - "Synchronize a knowledge base between two devices using Google Drive."
+    - "Make edits offline and synchronize after reconnection."
+    - "Edit the same page on two devices and verify that neither version is silently lost."
+    - "Test deletion propagation and attachment synchronization."
+    - "Test authorization, disconnection, provider failure, and retry."
+
+  portability_and_recovery:
+    - "Export and re-import a knowledge base, preserving its content and links."
+    - "Rebuild search data from saved content."
+    - "Test finite and unlimited revision retention."
+    - "Validate the application on Windows and document additional platform testing."
+
+open_questions:
+  - "Which scholarly providers should be enabled by default?"
+  - "Which document formats should support text extraction in the initial release?"
+  - "Which finite revision-retention presets should be offered alongside unlimited retention?"
+  - "Should optional local encryption be included in the initial release or scheduled immediately afterward?"

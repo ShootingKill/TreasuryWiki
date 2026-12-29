@@ -1,0 +1,309 @@
+"""Offline widget tests, with no filesystem or network fixtures."""
+
+import os
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import QBuffer, QIODevice, QMimeData, QPoint, Qt, QTimer
+from PyQt6.QtGui import QColor, QImage, QTextCharFormat
+from PyQt6.QtTest import QSignalSpy, QTest
+from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
+
+from editor import Editor, Viewer
+
+
+ID = "0123456789abcdef" * 2
+
+
+class EditorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.w = Editor()
+        self.addCleanup(self.w.close)
+        self.w.show()
+        self.app.processEvents()
+        dialog = patch.object(QMessageBox, "exec", return_value=QMessageBox.StandardButton.Cancel)
+        self.dialog = dialog.start()
+        self.addCleanup(dialog.stop)
+
+    def test_conversion_cancel_and_undo(self):
+        changed = QSignalSpy(self.w.changed)
+        original = "notes\r\n\r\n[ref][id]\r\n\r\n[id]: wiki:" + ID
+        self.w.load(original, {})
+        self.w.tabs.setCurrentIndex(2)
+        self.assertTrue(self.w.visual.isReadOnly())
+        self.dialog.assert_not_called()
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.dialog.assert_called_once()
+        self.assertEqual(self.w.tabs.currentIndex(), Editor.MARKDOWN)
+        self.dialog.return_value = QMessageBox.StandardButton.Ok
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.assertEqual(self.w.tabs.currentIndex(), Editor.VISUAL)
+        self.assertEqual(self.w.source(), original)
+        self.assertFalse(len(changed))
+        self.w.insert("**start** ")
+        self.assertTrue(self.w.source().startswith("**start** notes"))
+        self.assertTrue(len(changed))
+        self.w.visual.undo()
+        self.assertEqual(self.w.source(), original)
+
+    def test_format_selection_and_switch(self):
+        for mode in (0, 1):
+            for action, markup in (
+                ("Heading", "# sample"), ("Bold", "**sample**"), ("Italic", "*sample*"),
+                ("Heading 2", "## sample"), ("Heading 3", "### sample"), ("Strike", "~~sample~~"),
+                ("Bullets", "- sample"), ("Numbered", "1. sample"), ("Quote", "> sample"),
+                ("Code", "`sample`"), ("Table", "sample\n\n| Column A |"),
+            ):
+                with self.subTest(mode=mode, action=action):
+                    self.w.load("sample", {})
+                    self.w.tabs.setCurrentIndex(mode)
+                    edit = self.w.stack.currentWidget()
+                    edit.selectAll()
+                    self.assertEqual(self.w.selected(), "sample")
+                    if action == "Bold":
+                        QTest.keyClick(edit, Qt.Key.Key_B, Qt.KeyboardModifier.ControlModifier)
+                    else:
+                        next(a for a in self.w.actions() if a.text() == action).trigger()
+                    result = self.w.source()
+                    self.assertIn(markup, result)
+                    self.w.tabs.setCurrentIndex(2)
+                    self.assertIn("sample", self.w.visual.toPlainText())
+                    self.w.tabs.setCurrentIndex(Editor.MARKDOWN)
+                    self.assertEqual(self.w.raw.toPlainText(), result)
+
+    def test_symbol_shortcut(self):
+        def pick():
+            dialog = QApplication.activeModalWidget()
+            if dialog is None:
+                return
+            for button in dialog.findChildren(QPushButton):
+                if button.text() == "π":
+                    button.click()
+                    return
+            dialog.reject()
+
+        for mode in (0, 1):
+            self.w.load("sample", {})
+            self.w.tabs.setCurrentIndex(mode)
+            edit = self.w.stack.currentWidget()
+            edit.selectAll()
+            self.w.activateWindow()
+            self.app.processEvents()
+            QTimer.singleShot(0, pick)
+            QTest.keyClick(edit, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+            self.app.processEvents()
+            self.assertEqual(self.w.source(), "π")
+
+    def test_rich_text_and_image_alignment_reopen(self):
+        editor = self.w
+        editor.load(f"sample\n\n![test](asset:{ID})", {})
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = editor.visual
+        visual.setTextCursor(visual.document().find("sample"))
+        editor._style("Center")
+        editor._style("Underline")
+        editor._style("Superscript")
+        editor._style("Font")
+        family = editor.family.currentFont().family()
+        editor.points.setValue(18)
+        with patch("editor.QColorDialog.getColor", side_effect=[QColor("red"), QColor("yellow")]):
+            editor._style("Text colour")
+            editor._style("Highlight")
+        visual.moveCursor(visual.textCursor().MoveOperation.End)
+        editor._style("Right")
+        saved = editor.source()
+        reader = Viewer()
+        reader.render(saved, editor.images)
+        self.assertEqual(reader.toPlainText(), "sample\n\ufffc")
+        cursor = reader.document().find("sample")
+        fmt = cursor.charFormat()
+        self.assertEqual(fmt.fontFamilies(), [family])
+        self.assertEqual(fmt.fontPointSize(), 18)
+        self.assertTrue(fmt.fontUnderline())
+        self.assertEqual(fmt.verticalAlignment(), QTextCharFormat.VerticalAlignment.AlignSuperScript)
+        self.assertEqual(fmt.foreground().color(), QColor("red"))
+        self.assertEqual(fmt.background().color(), QColor("yellow"))
+        self.assertTrue(cursor.blockFormat().alignment() & Qt.AlignmentFlag.AlignHCenter)
+        self.assertTrue(reader.document().lastBlock().blockFormat().alignment() & Qt.AlignmentFlag.AlignRight)
+        editor.load(saved, {})
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        self.dialog.assert_not_called()
+
+    def test_script_toggles_follow_cursor_undo_and_context_menu(self):
+        editor = self.w
+        editor.load("plain value", {})
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = editor.visual
+        visual.setTextCursor(visual.document().find("value"))
+        sup = editor.style_actions["Superscript"]
+        sub = editor.style_actions["Subscript"]
+        editor.styles.widgetForAction(sup).click()
+        self.assertTrue(sup.isChecked())
+        sub.trigger()
+        self.assertTrue(sub.isChecked())
+        self.assertFalse(sup.isChecked())
+        visual.undo()
+        self.assertTrue(sup.isChecked())
+        self.assertFalse(sub.isChecked())
+        visual.setTextCursor(visual.document().find("plain"))
+        self.assertFalse(sup.isChecked())
+        visual.setTextCursor(visual.document().find("value"))
+        menu = visual.createStandardContextMenu()
+        self.addCleanup(menu.deleteLater)
+        editor._editor_menu(menu)
+        formatting = next(a.menu() for a in menu.actions() if a.text() == "Format")
+        action = next(a for a in formatting.actions() if a.text() == "Superscript")
+        self.assertTrue(action.isChecked())
+        action.trigger()
+        self.assertFalse(sup.isChecked())
+        self.assertEqual(editor.source(), "plain value")
+
+    def test_typing_mode_lists_and_find_toggles(self):
+        editor = self.w
+        editor.load("sample", {})
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        bold = editor.format_actions["Bold"]
+        bold.trigger()
+        self.assertTrue(bold.isChecked())
+        editor.visual.insertPlainText("new")
+        self.assertIn("**new**", editor.source())
+        editor.visual.moveCursor(editor.visual.textCursor().MoveOperation.End)
+        self.assertFalse(bold.isChecked())
+        bullets = editor.format_actions["Bullets"]
+        bullets.trigger()
+        self.assertTrue(bullets.isChecked())
+        bullets.trigger()
+        self.assertFalse(bullets.isChecked())
+        self.assertIsNone(editor.visual.textCursor().currentList())
+        editor.find_button.click()
+        self.assertTrue(editor.find_bar.isVisible())
+        editor.load("next", {})
+        self.assertFalse(editor.find_button.isChecked())
+        self.assertFalse(editor.find_bar.isVisible())
+
+    def test_table_edits_survive_markdown(self):
+        editor = self.w
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        editor._action("Table")
+        editor.visual.setTextCursor(editor.visual.document().find("Value"))
+        editor._table("Row below")
+        editor.visual.insertPlainText("new row")
+        editor._table("Column right")
+        editor.visual.insertPlainText("new column")
+        editor.load(editor.source(), {})
+        editor.tabs.setCurrentIndex(Editor.VISUAL)
+        cursor = editor.visual.document().find("new column")
+        table = cursor.currentTable()
+        self.assertEqual((table.rows(), table.columns()), (3, 3))
+        self.assertEqual(table.cellAt(2, 0).firstCursorPosition().block().text(), "new row")
+        editor.visual.setTextCursor(cursor)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            editor._table("Delete row")
+            editor._table("Delete column")
+        self.assertEqual((table.rows(), table.columns()), (2, 2))
+
+    def test_delete_table_cancel_and_undo(self):
+        original = "Before\n\n| Item |\n| --- |\n| Value |\n\nAfter"
+        self.dialog.return_value = QMessageBox.StandardButton.Ok
+        self.w.load(original, {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = self.w.visual
+        visual.setTextCursor(visual.document().find("Value"))
+        with patch.object(QMessageBox, "question", side_effect=[
+            QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes
+        ]):
+            self.w._table("Delete table")
+            self.assertEqual(self.w.source(), original)
+            self.w._table("Delete table")
+        self.assertEqual(self.w.source(), "Before\n\nAfter")
+        visual.undo()
+        self.assertEqual(self.w.source(), original)
+
+    def test_replace_all_is_one_undo_step(self):
+        self.w.load("one two one", {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.w.needle.setText("one")
+        self.w.replacement.setText("one more")
+        self.w._find()
+        self.assertEqual(self.w.selected(), "one")
+        self.w._replace_all()
+        self.assertEqual(self.w.source(), "one more two one more")
+        self.assertIn("5 words", self.w.counts.text())
+        self.w.visual.undo()
+        self.assertEqual(self.w.source(), "one two one")
+
+    def test_picker_and_visual_insert(self):
+        self.w.load("replace", {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.w.visual.selectAll()
+        links, images = QSignalSpy(self.w.pickLink), QSignalSpy(self.w.pickImage)
+        QTest.keyClick(self.w.visual, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(len(links), 1)
+        self.w.insert(f"[go](wiki:{ID})")
+        self.w._action("Image")
+        self.assertEqual(len(images), 1)
+        self.w.insert(f"![alt](asset:{ID})")
+        self.assertEqual(self.w.source(), f"[go](wiki:{ID})![alt](asset:{ID})")
+        self.w._action("Undo")
+        self.assertEqual(self.w.source(), f"[go](wiki:{ID})")
+        self.w._action("Redo")
+        self.assertIn("![alt]", self.w.source())
+
+    def test_click_only_exact_page_links(self):
+        followed = QSignalSpy(self.w.follow)
+        for target in ("file:///blocked", "https://invalid.example", f"wiki:{ID}?x",
+                       "wiki:abc", f"asset:{ID}", f"wiki:{ID}"):
+            self.w.load(f"[click]({target})", {})
+            self.w.tabs.setCurrentIndex(2)
+            self.app.processEvents()
+            edit = self.w.visual
+            pos = edit.cursorRect().center() + QPoint(2, 0)
+            self.assertEqual(edit.anchorAt(pos), target)
+            QTest.mouseClick(edit.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+        self.assertEqual(list(followed), [[ID]])
+
+    def test_images_are_memory_only(self):
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        image = QImage(5, 5, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        self.assertTrue(image.save(buf, "PNG"))
+        urls = [f"asset:{ID}", f"asset:{ID}/bad", "file:///blocked.png",
+                "relative.png", "https://invalid.example/x", "data:image/png,abc"]
+        self.w.load(" ".join(f"![a]({url})" for url in urls), {ID: bytes(buf.data())})
+        self.w.tabs.setCurrentIndex(2)
+        self.w.grab()
+        for url in urls:
+            self.assertEqual(self.w.images.cache[url].isNull(), url != urls[0])
+        self.w.load(f"![a]({urls[0]})", {ID: b"<svg/>"})
+        self.w.tabs.setCurrentIndex(2)
+        self.w.grab()
+        self.assertTrue(self.w.images.cache[urls[0]].isNull())
+
+    def test_html_and_rich_paste(self):
+        tag = '<img src="file:///blocked.png">'
+        self.w.load(tag, {})
+        self.w.tabs.setCurrentIndex(2)
+        self.assertEqual(self.w.visual.toPlainText(), tag)
+        for mode in (0, 1):
+            self.w.load("", {})
+            self.w.tabs.setCurrentIndex(mode)
+            edit = self.w.stack.currentWidget()
+            mime = QMimeData()
+            mime.setHtml(tag)
+            edit.insertFromMimeData(mime)
+            self.assertEqual(self.w.source(), "")
+            mime.setText("plain")
+            edit.insertFromMimeData(mime)
+            self.assertEqual(self.w.source(), "plain")
+            self.assertFalse(edit.acceptDrops())
+
+
+if __name__ == "__main__":
+    unittest.main()

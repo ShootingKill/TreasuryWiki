@@ -1,0 +1,893 @@
+"""Offline Markdown editor. See editor.rst for the visual editing subset."""
+
+import re
+import unicodedata
+from functools import partial
+
+from PyQt6.QtCore import QObject, QSignalBlocker, QSizeF, Qt, pyqtSignal
+from PyQt6.QtGui import (
+    QColor, QContextMenuEvent, QImage, QTextCharFormat, QTextCursor, QTextDocument,
+    QTextDocumentFragment, QTextFormat, QTextListFormat, QTextObjectInterface,
+)
+from PyQt6.QtWidgets import (
+    QColorDialog, QDialog, QFontComboBox, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QToolButton,
+    QTabBar, QTextEdit, QToolBar, QVBoxLayout, QWidget,
+)
+
+
+_ID = r"([0-9a-fA-F]{32})"
+_FEATURE = QTextDocument.MarkdownFeature
+_PROP = QTextFormat.Property
+_IMAGE = QTextFormat.ObjectTypes.UserObject.value
+_TABLE = "| Column A | Column B |\n| --- | --- |\n| Value | Value |"
+_ALIGN = {"Left": Qt.AlignmentFlag.AlignLeft, "Center": Qt.AlignmentFlag.AlignHCenter,
+          "Right": Qt.AlignmentFlag.AlignRight}
+_VERTICAL = QTextCharFormat.VerticalAlignment
+_SCRIPT = {"Superscript": _VERTICAL.AlignSuperScript, "Subscript": _VERTICAL.AlignSubScript}
+_STYLE = re.compile(r"<!--wiki:(?!align=)([a-zA-Z0-9=;]{1,1024})-->(.*?)<!--/wiki-->")
+
+
+def _style_format(properties):
+    fmt = QTextCharFormat()
+    for pair in properties.split(";"):
+        key, _, value = pair.partition("=")
+        if key == "font" and re.fullmatch(r"(?:[0-9a-f]{2}){1,256}", value):
+            try:
+                family = bytes.fromhex(value).decode()
+            except UnicodeDecodeError:
+                return None
+            if not family.isprintable():
+                return None
+            fmt.setFontFamilies([family])
+        elif key == "pt" and value.isdecimal() and 6 <= int(value) <= 144:
+            fmt.setFontPointSize(int(value))
+        elif key in ("ink", "mark") and re.fullmatch("[0-9a-f]{6}", value):
+            setter = fmt.setForeground if key == "ink" else fmt.setBackground
+            setter(QColor("#" + value))
+        elif pair == "underline":
+            fmt.setFontUnderline(True)
+        elif pair in _SCRIPT:
+            fmt.setVerticalAlignment(_SCRIPT[pair])
+        else:
+            return None
+    return fmt
+
+
+def _styled(text, fmt):
+    props = []
+    if fmt.fontFamilies() and not fmt.fontFixedPitch():
+        props.append("font=" + fmt.fontFamilies()[0].encode().hex())
+    if fmt.fontPointSize():
+        props.append(f"pt={int(fmt.fontPointSize())}")
+    if fmt.foreground().style() != Qt.BrushStyle.NoBrush and not fmt.anchorHref():
+        props.append("ink=" + fmt.foreground().color().name()[1:])
+    if fmt.background().style() != Qt.BrushStyle.NoBrush:
+        props.append("mark=" + fmt.background().color().name()[1:])
+    if fmt.fontUnderline():
+        props.append("underline")
+    for name, alignment in _SCRIPT.items():
+        if fmt.verticalAlignment() == alignment:
+            props.append(name)
+    return f"<!--wiki:{';'.join(props)}-->{text}<!--/wiki-->" if props else text
+
+
+def _restore_styles(block):
+    text = block.text()
+    if "<!--wiki:" not in text or block.blockFormat().hasProperty(_PROP.BlockCodeFence):
+        return
+    cursor = QTextCursor(block)
+    start = block.position()
+    # Qt positions count UTF-16 code units, including both halves of emoji.
+    offsets = [start]
+    for char in text:
+        offsets.append(offsets[-1] + (2 if ord(char) > 65535 else 1))
+    keep = QTextCursor.MoveMode.KeepAnchor
+    for match in reversed(list(_STYLE.finditer(text))):
+        fmt = _style_format(match[1])
+        if fmt is None:
+            continue
+        cursor.setPosition(offsets[match.end(2)])
+        cursor.setPosition(offsets[match.end()], keep)
+        cursor.removeSelectedText()
+        cursor.setPosition(offsets[match.start(2)], keep)
+        cursor.mergeCharFormat(fmt)
+        cursor.setPosition(offsets[match.start(2)])
+        cursor.setPosition(offsets[match.start()], keep)
+        cursor.removeSelectedText()
+    alignment = re.match(r"<!--wiki:align=(Center|Right)-->", text)
+    if alignment:
+        cursor.setPosition(start)
+        cursor.setPosition(start + alignment.end(), keep)
+        cursor.removeSelectedText()
+        fmt = cursor.blockFormat()
+        fmt.setAlignment(_ALIGN[alignment[1]])
+        cursor.setBlockFormat(fmt)
+
+
+class _Images(QObject, QTextObjectInterface):
+    """Paint memory images without invoking Qt's file-backed image handler."""
+
+    def reset(self, images):
+        self.data = images
+        self.cache = {}
+
+    def image(self, fmt):
+        name = fmt.stringProperty(_PROP.ImageName)
+        if name not in self.cache:
+            match = re.fullmatch("asset:" + _ID, name)
+            raw = self.data.get(match[1], b"") if match else b""
+            image = QImage()
+            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                image.loadFromData(raw, "PNG")
+            elif raw.startswith(b"\xff\xd8\xff"):
+                image.loadFromData(raw, "JPEG")
+            self.cache[name] = image
+        return self.cache[name]
+
+    def intrinsicSize(self, doc, pos, fmt):
+        image = self.image(fmt)
+        if image.isNull():
+            return QSizeF(140, 24)
+        size = QSizeF(image.size())
+        if size.width() > 640:
+            size.scale(640, size.height(), Qt.AspectRatioMode.KeepAspectRatio)
+        return size
+
+    def drawObject(self, painter, rect, doc, pos, fmt):
+        image = self.image(fmt)
+        if image.isNull():
+            painter.drawText(rect, "[Image unavailable]")
+        else:
+            painter.drawImage(rect, image)
+
+
+class _Document(QTextDocument):
+    def loadResource(self, kind, url):
+        return b""
+
+
+def _runs(block):
+    it = block.begin()
+    while not it.atEnd():
+        yield it.fragment()
+        it += 1
+
+
+def _parse(text):
+    # Never lay out an untrusted native image, even in an insertion fragment.
+    doc = _Document()
+    doc.setLayoutEnabled(False)
+    doc.setMarkdown(text, _FEATURE.MarkdownDialectGitHub | _FEATURE.MarkdownNoHTML)
+    block = doc.begin()
+    replacements = []
+    while block.isValid():
+        for run in _runs(block):
+            fmt = run.charFormat()
+            if fmt.isImageFormat():
+                fmt.setObjectType(_IMAGE)
+                replacements.append((run.position(), run.length(), fmt))
+        block = block.next()
+    cursor = QTextCursor(doc)
+    for pos, length, fmt in replacements:
+        cursor.setPosition(pos)
+        cursor.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
+        cursor.setCharFormat(fmt)
+    if "<!--wiki:" in text:
+        block = doc.begin()
+        while block.isValid():
+            _restore_styles(block)
+            block = block.next()
+    doc.clearUndoRedoStacks()
+    doc.setModified(False)
+    return doc
+
+
+def _escape(text):
+    return re.sub(r"([\\`*_\[\]|])", r"\\\1", text)
+
+
+def _inline(block, header=False):
+    parts = []
+    for name in ("Center", "Right"):
+        if block.blockFormat().alignment() & _ALIGN[name]:
+            parts.append(f"<!--wiki:align={name}-->")
+    for run in _runs(block):
+        fmt = run.charFormat()
+        raw = run.text()
+        if fmt.objectType() == _IMAGE:
+            alt = _escape(fmt.stringProperty(_PROP.ImageAltText))
+            text = f"![{alt}]({fmt.stringProperty(_PROP.ImageName)})" * len(raw)
+        elif fmt.fontFixedPitch():
+            ticks = "`" * (1 + max(map(len, re.findall("`+", raw)), default=0))
+            pad = " " if "`" in raw else ""
+            text = ticks + pad + raw + pad + ticks
+        else:
+            text = _escape(raw)
+            bold = fmt.fontWeight() >= 700 and not header
+            marker = "**" * bold + "*" * fmt.fontItalic()
+            if marker and text.strip():
+                text = re.sub(r"^(\s*)(.*?)(\s*)$", rf"\1{marker}\2{marker}\3", text)
+            if fmt.fontStrikeOut():
+                text = f"~~{text}~~"
+        if fmt.anchorHref():
+            text = f"[{text}]({fmt.anchorHref()})"
+        parts.append(_styled(text, fmt))
+    return "".join(parts)
+
+
+def _markdown(doc):
+    # Qt's writer can omit emphasis with the offscreen font backend.
+    lines = []
+    previous_list = None
+    block = doc.begin()
+    while block.isValid():
+        table = QTextCursor(block).currentTable()
+        fmt = block.blockFormat()
+        listing = block.textList()
+        if lines and (not listing or listing != previous_list):
+            lines.append("")
+        previous_list = listing
+        if table:
+            for row in range(table.rows()):
+                cells = []
+                for col in range(table.columns()):
+                    cell = table.cellAt(row, col)
+                    first = cell.firstCursorPosition().block()
+                    last = cell.lastCursorPosition().block()
+                    values = [_inline(first, row == 0)]
+                    while first != last:
+                        first = first.next()
+                        values.append(_inline(first, row == 0))
+                    cells.append(" ".join(values))
+                lines.append("| " + " | ".join(cells) + " |")
+                if row == 0:
+                    lines.append("|" + " --- |" * table.columns())
+            block = table.lastCursorPosition().block().next()
+            continue
+        if fmt.hasProperty(_PROP.BlockCodeFence):
+            fence = fmt.stringProperty(_PROP.BlockCodeFence) * 3
+            lines.append(fence + fmt.stringProperty(_PROP.BlockCodeLanguage))
+            while block.isValid() and block.blockFormat().hasProperty(_PROP.BlockCodeFence):
+                lines.append(block.text())
+                block = block.next()
+            lines.append(fence)
+            continue
+        level = fmt.headingLevel()
+        prefix = "> " * fmt.intProperty(_PROP.BlockQuoteLevel)
+        if listing:
+            ordered = listing.format().style() == QTextListFormat.Style.ListDecimal
+            prefix += f"{listing.itemNumber(block) + 1}. " if ordered else "- "
+        if level:
+            prefix += "#" * level + " "
+        lines.append(prefix + _inline(block, bool(level)))
+        block = block.next()
+    return "\n".join(lines).strip("\n")
+
+
+class _Edit(QTextEdit):
+    follow = pyqtSignal(str)
+    extendMenu = pyqtSignal(QMenu)
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptRichText(False)
+        self.setAcceptDrops(False)
+        self.zoom_steps = 0
+
+    def set_zoom(self, steps):
+        with QSignalBlocker(self):
+            self.zoomIn(steps - self.zoom_steps)
+        self.zoom_steps = steps
+
+    def render(self, text, images):
+        doc = _parse(text)
+        doc.setParent(self)
+        doc.setDefaultFont(self.font())
+        doc.documentLayout().registerHandler(_IMAGE, images)
+        doc.setLayoutEnabled(True)
+        self.blockSignals(True)
+        self.setDocument(doc)
+        self.blockSignals(False)
+
+    def insertFromMimeData(self, source):
+        if source.hasFormat("text/plain") and not self.isReadOnly():
+            self.insertPlainText(source.text())
+
+    def contextMenuEvent(self, event):
+        if event.reason() == QContextMenuEvent.Reason.Mouse:
+            hit = self.cursorForPosition(event.pos())
+            cursor = self.textCursor()
+            if not cursor.selectionStart() <= hit.position() <= cursor.selectionEnd():
+                self.setTextCursor(hit)
+        menu = self.createStandardContextMenu()
+        self.extendMenu.emit(menu)
+        menu.exec(event.globalPos())
+        menu.deleteLater()
+
+    def mouseReleaseEvent(self, event):
+        href = self.anchorAt(event.position().toPoint())
+        super().mouseReleaseEvent(event)
+        match = re.fullmatch("wiki:" + _ID, href)
+        if match and event.button() == Qt.MouseButton.LeftButton and not self.textCursor().hasSelection():
+            self.follow.emit(match[1])
+
+
+class Viewer(_Edit):
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+        self.setFrameShape(QTextEdit.Shape.NoFrame)
+        self.setPlaceholderText("This page is empty. Choose Edit to start writing.")
+
+
+class Editor(QWidget):
+    VISUAL, MARKDOWN, PREVIEW = range(3)
+    changed = pyqtSignal()
+    follow = pyqtSignal(str)
+    pickLink = pyqtSignal()
+    pickImage = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.tabs = QTabBar()
+        for title in ("Visual", "Markdown", "Preview"):
+            self.tabs.addTab(title)
+        self.toolbar = QToolBar()
+        self.insert_bar = QToolBar()
+        self.styles = QToolBar()
+        self.stack = QStackedWidget()
+        self.raw, self.visual = _Edit(), _Edit()
+        self.images = _Images(self)
+        self.stack.addWidget(self.raw)
+        self.stack.addWidget(self.visual)
+        layout = QVBoxLayout(self)
+        for widget in (self.tabs, self.toolbar, self.styles, self.insert_bar, self.stack):
+            layout.addWidget(widget)
+        self._style_controls()
+        self._page_tools(layout)
+        self.format_actions = {}
+        bar = self.toolbar
+        for name, label, shortcut in (
+            ("Undo", "↶", "Ctrl+Z"), ("Redo", "↷", "Ctrl+Y"),
+            ("Heading", "H1", "Ctrl+1"), ("Heading 2", "H2", "Ctrl+2"),
+            ("Heading 3", "H3", "Ctrl+3"),
+            ("Bold", "B", "Ctrl+B"), ("Italic", "I", "Ctrl+I"),
+            ("Strike", "S", "Ctrl+Shift+X"), ("Code", "</>", "Ctrl+`"),
+            ("Shortcuts", "? Help", "F1"),
+            ("Bullets", "• List", "Ctrl+Shift+8"), ("Numbered", "1. List", "Ctrl+Shift+7"),
+            ("Quote", "❝ Quote", "Ctrl+Shift+Q"), ("Link", "Link", "Ctrl+K"),
+            ("Image", "Image", "Ctrl+Shift+I"), ("Table", "▦ Table", "Ctrl+Shift+T"),
+            ("Symbols", "Ω Symbols", "Ctrl+M"),
+        ):
+            if name == "Bullets":
+                bar = self.insert_bar
+            if name in ("Heading", "Bold", "Link", "Symbols"):
+                bar.addSeparator()
+            action = bar.addAction(name)
+            if name in ("Heading", "Heading 2", "Heading 3", "Bold", "Italic", "Strike",
+                        "Code", "Bullets", "Numbered", "Quote"):
+                self.format_actions[name] = action
+            button = bar.widgetForAction(action)
+            action.setIconText(label)
+            button.setAccessibleName(name)
+            font = button.font()
+            font.setBold(name == "Bold")
+            font.setItalic(name == "Italic")
+            font.setStrikeOut(name == "Strike")
+            button.setFont(font)
+            action.setShortcut(shortcut)
+            action.setToolTip(f"{name} ({shortcut})")
+            action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            self.addAction(action)
+            action.triggered.connect(partial(self._action, name))
+        self.visual.follow.connect(self.follow)
+        for edit in (self.visual, self.raw):
+            edit.extendMenu.connect(self._editor_menu)
+            edit.cursorPositionChanged.connect(self._sync_toggles)
+            edit.selectionChanged.connect(self._sync_toggles)
+        self.visual.currentCharFormatChanged.connect(self._sync_toggles)
+        self.raw.textChanged.connect(self._edited)
+        self.visual.textChanged.connect(self._edited)
+        self.tabs.currentChanged.connect(self._switch)
+        self.load("", {})
+
+    def _sync_toggles(self):
+        visual = self.tabs.currentIndex() == self.VISUAL
+        if visual:
+            cursor = self.visual.textCursor()
+            fmt = self.visual.currentCharFormat()
+            block = cursor.blockFormat()
+            level = block.headingLevel()
+            listing = cursor.currentList()
+            numbered = bool(listing and listing.format().style() == QTextListFormat.Style.ListDecimal)
+            active = {
+                "Bold": fmt.fontWeight() >= 700, "Italic": fmt.fontItalic(),
+                "Strike": fmt.fontStrikeOut(), "Code": fmt.fontFixedPitch(),
+                "Bullets": bool(listing) and not numbered, "Numbered": numbered,
+                "Quote": bool(block.intProperty(_PROP.BlockQuoteLevel)),
+            }
+            self.style_actions["Underline"].setChecked(fmt.fontUnderline())
+            for name, alignment in _SCRIPT.items():
+                self.style_actions[name].setChecked(fmt.verticalAlignment() == alignment)
+            for action in self.style_menus["Align"].actions():
+                action.setChecked(bool(block.alignment() & _ALIGN[action.text()]))
+        else:
+            # Markdown inline tools insert delimiters; they don't set a typing mode.
+            heading = re.match(r"(#{1,3}) +", self.raw.textCursor().block().text())
+            level = len(heading[1]) if heading else 0
+            active = {}
+        for index, name in enumerate(("Heading", "Heading 2", "Heading 3"), 1):
+            active[name] = level == index
+        for name, action in self.format_actions.items():
+            action.setCheckable(name in active)
+            action.setChecked(active.get(name, False))
+
+    def _editor_menu(self, menu):
+        if self.tabs.currentIndex() == self.PREVIEW:
+            return
+        visual = self.tabs.currentIndex() == self.VISUAL
+        commands = {action.text(): action for action in self.actions()}
+        menu.addSeparator()
+        in_table = visual and self.visual.textCursor().currentTable() is not None
+        if in_table:
+            menu.addMenu(self.style_menus["Edit table"])
+        formatting = menu.addMenu("Format")
+        for name in ("Bold", "Italic", "Strike", "Code"):
+            formatting.addAction(commands[name])
+        if visual:
+            formatting.addActions(list(self.style_actions.values()))
+            menu.addMenu(self.style_menus["Align"])
+        formatting.addSeparator()
+        for name in ("Heading", "Heading 2", "Heading 3", "Bullets", "Numbered", "Quote"):
+            formatting.addAction(commands[name])
+        insert = menu.addMenu("Insert")
+        for name in ("Link", "Image", "Symbols"):
+            insert.addAction(commands[name])
+        if not in_table:
+            insert.addAction(commands["Table"])
+        find = menu.addAction("Find / replace")
+        find.setCheckable(True)
+        find.setChecked(self.find_button.isChecked())
+        find.triggered.connect(self.find_button.click)
+
+    def _style_controls(self):
+        self.style_actions = {}
+        self.style_menus = {}
+        self.family = QFontComboBox()
+        self.family.setMaximumWidth(140)
+        self.family.setToolTip("Font family")
+        self.family.activated.connect(lambda: self._style("Font"))
+        self.points = QSpinBox()
+        self.points.setRange(6, 144)
+        self.points.setSuffix(" pt")
+        self.points.setKeyboardTracking(False)
+        self.points.valueChanged.connect(lambda: self._style("Size"))
+        self.styles.addWidget(self.family)
+        self.styles.addWidget(self.points)
+        for name, label in (("Underline", "U"), ("Text colour", "A"), ("Highlight", "Mark"),
+                            ("Superscript", "x²"), ("Subscript", "x₂")):
+            action = self.styles.addAction(name)
+            action.setIconText(label)
+            action.setCheckable(name == "Underline" or name in _SCRIPT)
+            self.style_actions[name] = action
+            action.setToolTip(name)
+            if name == "Underline":
+                action.setShortcut("Ctrl+U")
+                action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                action.setToolTip("Underline (Ctrl+U)")
+                self.visual.addAction(action)
+            action.triggered.connect(partial(self._style, name))
+        for label, options, callback in (
+            ("Align", _ALIGN, self._style),
+            ("Edit table", ("Row above", "Row below", "Column left", "Column right",
+                            "Delete row", "Delete column", "Delete table"), self._table),
+        ):
+            button = QToolButton()
+            button.setText(label)
+            button.setToolTip("Align paragraph or image" if label == "Align" else "Edit rows and columns or delete table")
+            button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(label, button)
+            self.style_menus[label] = menu
+            for option in options:
+                action = menu.addAction(option)
+                action.setCheckable(option in _ALIGN)
+                action.triggered.connect(partial(callback, option))
+            button.setMenu(menu)
+            self.styles.addWidget(button)
+        self.styles.setStyleSheet("QToolButton { padding: 3px; }")
+        self.visual.currentCharFormatChanged.connect(self._sync_font)
+        self._sync_font(self.visual.currentCharFormat())
+
+    def _sync_font(self, fmt):
+        with QSignalBlocker(self.family), QSignalBlocker(self.points):
+            font = fmt.font().resolve(self.visual.document().defaultFont())
+            self.family.setCurrentFont(font)
+            self.points.setValue(font.pointSize())
+
+    def _style(self, name):
+        edit = self.visual
+        if name in _ALIGN:
+            edit.setAlignment(_ALIGN[name])
+        else:
+            fmt = QTextCharFormat()
+            current = edit.currentCharFormat()
+            if name == "Font":
+                fmt.setFontFamilies([self.family.currentFont().family()])
+            elif name == "Size":
+                fmt.setFontPointSize(self.points.value())
+            elif name == "Underline":
+                fmt.setFontUnderline(not current.fontUnderline())
+            elif name in _SCRIPT:
+                alignment = _SCRIPT[name]
+                fmt.setVerticalAlignment(_VERTICAL.AlignNormal if current.verticalAlignment() == alignment
+                                         else alignment)
+            else:
+                color = QColorDialog.getColor(edit.textColor() if name == "Text colour" else QColor("yellow"),
+                                              self, name)
+                if not color.isValid():
+                    return
+                if name == "Text colour":
+                    fmt.setForeground(color)
+                else:
+                    fmt.setBackground(color)
+            edit.mergeCurrentCharFormat(fmt)
+        self._sync_toggles()
+        edit.setFocus()
+
+    def _table(self, option):
+        cursor = self.visual.textCursor()
+        table = cursor.currentTable()
+        if not table:
+            QMessageBox.information(self, "Edit table", "Click inside a table first.")
+            return
+        cell = table.cellAt(cursor)
+        row, col = cell.row(), cell.column()
+        if option.startswith("Delete"):
+            if (option == "Delete column" and table.columns() == 1
+                    or option == "Delete row" and table.rows() <= 2):
+                QMessageBox.information(self, "Edit table", "Keep a header, one data row and one column.")
+                return
+            if QMessageBox.question(self, "Edit table", option + " including its contents?",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                    QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+                return
+            if option == "Delete table":
+                table.removeRows(0, table.rows())
+                self.visual.setFocus()
+                return
+        cursor.beginEditBlock()
+        if option.startswith("Row"):
+            row += int(option == "Row below")
+            table.insertRows(row, 1)
+        elif option.startswith("Column"):
+            col += int(option == "Column right")
+            table.insertColumns(col, 1)
+        elif option == "Delete row":
+            table.removeRows(row, 1)
+        else:
+            table.removeColumns(col, 1)
+        cursor.endEditBlock()
+        cell = table.cellAt(min(row, table.rows() - 1), min(col, table.columns() - 1))
+        self.visual.setTextCursor(cell.firstCursorPosition())
+        self.visual.setFocus()
+
+    def _page_tools(self, layout):
+        self.find_button = QPushButton("Find / replace")
+        self.find_button.setCheckable(True)
+        self.find_bar = QWidget()
+        row = QHBoxLayout(self.find_bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.needle = QLineEdit(placeholderText="Find in page")
+        self.replacement = QLineEdit(placeholderText="Replace with")
+        row.addWidget(self.needle)
+        row.addWidget(self.replacement)
+        self.needle.returnPressed.connect(self._find)
+        for text, slot in (("Next", self._find), ("Replace", self._replace),
+                           ("Replace all", self._replace_all), ("Close", self.find_button.click)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        layout.addWidget(self.find_bar)
+        self.find_bar.hide()
+        footer = QHBoxLayout()
+        self.counts = QLabel()
+        footer.addWidget(self.counts, 1)
+        self.feedback = QLabel()
+        footer.addWidget(self.feedback)
+        self.find_button.setShortcut("Ctrl+Alt+F")
+        self.find_button.setToolTip("Find and replace (Ctrl+Alt+F)")
+        self.find_button.toggled.connect(self.find_bar.setVisible)
+        self.find_button.toggled.connect(self._open_find)
+        footer.addWidget(self.find_button)
+        layout.addLayout(footer)
+
+    def _open_find(self):
+        if not self.find_button.isChecked():
+            self.stack.currentWidget().setFocus()
+            return
+        if self.selected():
+            self.needle.setText(self.selected())
+        self.needle.selectAll()
+        self.needle.setFocus()
+
+    def _find(self):
+        edit = self.stack.currentWidget()
+        term = self.needle.text()
+        if not term:
+            self.feedback.setText("Enter search text")
+            return
+        match = edit.document().find(term, edit.textCursor())
+        if match.isNull():
+            match = edit.document().find(term)
+        self.feedback.setText("Not found" if match.isNull() else "")
+        if not match.isNull():
+            edit.setTextCursor(match)
+
+    def _replace(self):
+        term = self.needle.text()
+        if term and self.selected().casefold() == term.casefold():
+            self.stack.currentWidget().insertPlainText(self.replacement.text())
+        self._find()
+
+    def _replace_all(self):
+        term = self.needle.text()
+        if not term:
+            self.feedback.setText("Enter search text")
+            return
+        doc = self.stack.currentWidget().document()
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        count, pos = 0, 0
+        while True:
+            match = doc.find(term, pos)
+            if match.isNull():
+                break
+            match.insertText(self.replacement.text())
+            pos = match.position()
+            count += 1
+        cursor.endEditBlock()
+        self.feedback.setText(f"Replaced {count}")
+
+    def _count(self):
+        text = self.stack.currentWidget().toPlainText()
+        self.counts.setText(f"{len(text.split())} words  ·  {len(text)} characters")
+
+    def load(self, text: str, images: dict[str, bytes]):
+        self.images.reset(images)
+        self._text = text
+        self._rendered = None
+        self._approved = False
+        self.tabs.setCurrentIndex(self.MARKDOWN)
+        self._set_raw(text)
+        self.find_button.setChecked(False)
+        self.feedback.clear()
+        self.styles.hide()
+        self._count()
+        self._sync_toggles()
+
+    def _set_raw(self, text):
+        self.raw.blockSignals(True)
+        self.raw.setPlainText(text)
+        self.raw.blockSignals(False)
+
+    def _edited(self):
+        if self.sender() is self.raw:
+            self._text = self.raw.document().toRawText().replace("\u2029", "\n")
+            self._rendered = None
+            self._approved = False
+        else:
+            self._text = _markdown(self.visual.document()) if self.visual.document().isModified() else self._original
+            self._rendered = self._text
+        self._count()
+        self._sync_toggles()
+        self.changed.emit()
+
+    def _confirm(self, before, after):
+        if before == after or before == after + "\n":
+            return True
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setWindowTitle("Review visual conversion")
+        box.setText("Unsupported Markdown or spacing may change on editing. "
+                    "See details for the original and proposed Markdown.")
+        box.setDetailedText(f"Original:\n{before}\n\nVisual conversion:\n{after}")
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return box.exec() == QMessageBox.StandardButton.Ok
+
+    def _switch(self, mode):
+        if mode == self.MARKDOWN:
+            if self.raw.toPlainText() != self._text:
+                self._set_raw(self._text)
+            self.stack.setCurrentWidget(self.raw)
+        else:
+            if self._rendered != self._text:
+                self.visual.render(self._text, self.images)
+                self._original = self._rendered = self._text
+            if mode == self.VISUAL and not self._approved:
+                if not self._confirm(self._text, _markdown(self.visual.document())):
+                    self.tabs.setCurrentIndex(self.MARKDOWN)
+                    return
+                self._approved = True
+            self.visual.setReadOnly(mode == self.PREVIEW)
+            self.stack.setCurrentWidget(self.visual)
+        self.toolbar.setEnabled(mode != self.PREVIEW)
+        self.insert_bar.setEnabled(mode != self.PREVIEW)
+        self.styles.setVisible(mode == self.VISUAL)
+        self.find_bar.setEnabled(mode != self.PREVIEW)
+        self._count()
+        self._sync_toggles()
+        if mode == self.VISUAL:
+            self._sync_font(self.visual.currentCharFormat())
+        self.stack.currentWidget().setFocus()
+
+    def source(self) -> str:
+        return self._text
+
+    def selected(self) -> str:
+        return self.stack.currentWidget().textCursor().selectedText().replace("\u2029", "\n")
+
+    def insert(self, text: str):
+        if self.tabs.currentIndex() == self.MARKDOWN:
+            self.raw.insertPlainText(text)
+        else:
+            doc = _parse(text)
+            if not self._confirm(text.strip(), _markdown(doc).strip()):
+                return
+            self.tabs.setCurrentIndex(self.VISUAL)
+            if self.tabs.currentIndex() == self.VISUAL:
+                cursor = self.visual.textCursor()
+                if not text.strip():
+                    cursor.insertText(text)
+                    return
+                block = doc.begin()
+                fmt = block.blockFormat()
+                if (doc.blockCount() == 1 and not block.textList()
+                        and not fmt.headingLevel() and not fmt.intProperty(_PROP.BlockQuoteLevel)
+                        and not fmt.hasProperty(_PROP.BlockCodeFence)):
+                    # Inserting a whole document would reset the destination heading/list.
+                    cursor.beginEditBlock()
+                    cursor.removeSelectedText()
+                    cursor.insertText(text[:len(text) - len(text.lstrip())], QTextCharFormat())
+                    for run in _runs(block):
+                        cursor.insertText(run.text(), run.charFormat())
+                    cursor.insertText(text[len(text.rstrip()):], QTextCharFormat())
+                    cursor.endEditBlock()
+                else:
+                    cursor.insertFragment(QTextDocumentFragment(doc))
+
+    def _symbols(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Insert a symbol")
+        grid = QGridLayout(dialog)
+        for row, (group, symbols) in enumerate((
+            ("Math", "±×÷≈≠≤≥∞√∑∫π"),
+            ("Greek", "αβγδεθλμσφψω"),
+            ("Arrows", "←→↑↓↔⇒⇔↗↘↳"),
+            ("Writing", "—–…•✓✗§©®™°²"),
+        )):
+            grid.addWidget(QLabel(group), row, 0)
+            for col, symbol in enumerate(symbols, 1):
+                button = QPushButton(symbol)
+                button.setFixedSize(36, 36)
+                button.setStyleSheet("font-size: 18px")
+                button.setToolTip(unicodedata.name(symbol).title())
+                button.setAccessibleName(button.toolTip())
+                button.clicked.connect(lambda checked, s=symbol: dialog.done(ord(s)))
+                grid.addWidget(button, row, col)
+        code = dialog.exec()
+        dialog.deleteLater()
+        if code:
+            self.stack.currentWidget().insertPlainText(chr(code))
+        self.stack.currentWidget().setFocus()
+
+    def _action(self, name, checked=False):
+        if self.tabs.currentIndex() == self.PREVIEW:
+            return
+        edit = self.stack.currentWidget()
+        if name == "Symbols":
+            self._symbols()
+        elif name == "Shortcuts":
+            QMessageBox.information(self, "Formatting shortcuts",
+                                    "Underline (Ctrl+U, Visual)\nFind / replace (Ctrl+Alt+F)\n" + "\n".join(
+                a.toolTip() for a in self.actions()))
+        elif name == "Link":
+            self.pickLink.emit()
+        elif name == "Image":
+            self.pickImage.emit()
+        elif name == "Undo":
+            edit.undo()
+        elif name == "Redo":
+            edit.redo()
+        elif name == "Table":
+            cursor = edit.textCursor()
+            cursor.setPosition(cursor.selectionEnd())
+            edit.setTextCursor(cursor)
+            self.insert("\n\n" + _TABLE + "\n\n")
+        elif edit is self.raw:
+            self._format_raw(name)
+        else:
+            self._format_visual(name)
+        self._sync_toggles()
+
+    def _format_raw(self, name):
+        cursor = self.raw.textCursor()
+        marker = {"Bold": "**", "Italic": "*", "Code": "`", "Strike": "~~"}.get(name)
+        if marker:
+            empty = not cursor.hasSelection()
+            cursor.insertText(marker + self.selected() + marker)
+            if empty:
+                cursor.movePosition(QTextCursor.MoveOperation.Left, n=len(marker))
+            self.raw.setTextCursor(cursor)
+            return
+        prefix = {"Heading": "# ", "Heading 2": "## ", "Heading 3": "### ",
+                  "Bullets": "- ", "Numbered": "1. ", "Quote": "> "}[name]
+        start = cursor.selectionStart()
+        cursor.setPosition(cursor.selectionEnd())
+        cursor.beginEditBlock()
+        while True:
+            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+            done = cursor.position() <= start
+            if name.startswith("Heading"):
+                old = re.match(r"#{1,6} +", cursor.block().text())
+                if old:
+                    cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor, old.end())
+                cursor.insertText("" if old and old[0] == prefix else prefix)
+            else:
+                cursor.insertText(prefix)
+            if done or not cursor.movePosition(QTextCursor.MoveOperation.PreviousBlock):
+                break
+        cursor.endEditBlock()
+
+    def _format_visual(self, name):
+        cursor = self.visual.textCursor()
+        if name in ("Bullets", "Numbered"):
+            style = QTextListFormat.Style
+            target = style.ListDisc if name == "Bullets" else style.ListDecimal
+            listing = cursor.currentList()
+            if listing and listing.format().style() == target:
+                cursor.beginEditBlock()
+                block = cursor.document().findBlock(cursor.selectionStart())
+                end = max(cursor.selectionStart(), cursor.selectionEnd() - 1)
+                while block.isValid() and block.position() <= end:
+                    if block.textList() == listing:
+                        listing.remove(block)
+                    block = block.next()
+                cursor.endEditBlock()
+            else:
+                cursor.createList(target)
+            return
+        fmt = QTextCharFormat()
+        current = cursor.charFormat()
+        cursor.beginEditBlock()
+        if name.startswith("Heading"):
+            block = cursor.blockFormat()
+            requested = {"Heading": 1, "Heading 2": 2, "Heading 3": 3}[name]
+            level = 0 if block.headingLevel() == requested else requested
+            block.setHeadingLevel(level)
+            cursor.setBlockFormat(block)
+            if not cursor.hasSelection():
+                cursor.select(QTextCursor.SelectionType.LineUnderCursor)
+            fmt.setFontWeight(700 if level else 400)
+            fmt.setProperty(_PROP.FontSizeAdjustment, 4 - level if level else 0)
+            cursor.mergeCharFormat(fmt)
+        elif name == "Quote":
+            block = cursor.blockFormat()
+            level = int(not block.intProperty(_PROP.BlockQuoteLevel))
+            block.setProperty(_PROP.BlockQuoteLevel, level)
+            block.setLeftMargin(level * 40)
+            cursor.setBlockFormat(block)
+        else:
+            if name == "Bold":
+                fmt.setFontWeight(400 if current.fontWeight() >= 700 else 700)
+            elif name == "Italic":
+                fmt.setFontItalic(not current.fontItalic())
+            elif name == "Strike":
+                fmt.setFontStrikeOut(not current.fontStrikeOut())
+            else:
+                enabled = not current.fontFixedPitch()
+                fmt.setFontFixedPitch(enabled)
+                fmt.setFontFamilies(["monospace" if enabled else self.visual.font().family()])
+            self.visual.mergeCurrentCharFormat(fmt)
+        cursor.endEditBlock()

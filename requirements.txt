@@ -1,0 +1,7 @@
+PyQt6>=6.8,<7
+cryptography>=44
+pypdf>=6
+defusedxml>=0.7
+requests>=2.32
+google-auth-oauthlib>=1.2
+keyring>=25

@@ -1,0 +1,213 @@
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import wiki
+import vault
+
+
+class DesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = wiki.QApplication.instance() or wiki.QApplication([])
+
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "test.wiki"
+        self.w = wiki.Wiki()
+        self.addCleanup(self.w.deleteLater)
+        self.root = vault.uid()
+        data = vault.new("Research")
+        vault.update(data, self.root, vault.revision("Home"))
+        token = vault.write(self.path, vault.pack(data))
+        self.w.activate(self.path, data, "", token)
+
+    def test_link_navigation_save_search_delete(self):
+        w = self.w
+        w.add_page("Child", f"[Parent](wiki:{self.root})", self.root)
+        child = w.current
+        w.navigate(self.root)
+        self.assertIn("Child", w.related.item(0).text())
+        w.editor.insert("solstice")
+        self.assertTrue(w.dirty)
+        with patch("wiki.message", return_value=wiki.B.Cancel):
+            w.navigate(child)
+        self.assertEqual(w.current, self.root)
+        w.title.setText("New name")
+        self.assertTrue(w.save())
+        self.assertEqual(vault.unpack(self.path.read_bytes())["pages"][self.root]["title"], "New name")
+        w.query.setText("solstice")
+        w.search()
+        self.assertEqual(w.results.count(), 1)
+        with patch("wiki.message", return_value=wiki.B.Yes):
+            w.delete()
+        w.search()
+        self.assertFalse(w.results.count())
+        self.assertFalse(w.data["pages"])
+
+    def test_view_preserves_unsaved_edits_and_selection_for_ai(self):
+        w = self.w
+        self.assertTrue(w.title.isReadOnly() and w.tags.isReadOnly() and w.viewer.isReadOnly())
+        self.assertTrue(w.editor.isHidden())
+        w.edit_button.click()
+        self.assertIs(w.editor.stack.currentWidget(), w.editor.visual)
+        w.editor.insert("**draft**")
+        w.view_button.click()
+        self.assertEqual(w.viewer.toPlainText(), "draft")
+        self.assertTrue(w.dirty)
+        w.viewer.selectAll()
+        with patch("wiki.services.ai", return_value="notes") as ai:
+            w.ai()
+        self.assertEqual(ai.call_args.args[1], "draft")
+        self.assertEqual(w.editor.source(), "**draft**\n\nnotes")
+        self.assertFalse(w.title.isReadOnly())
+        self.assertTrue(w.viewer.isHidden())
+
+    def test_zoom_does_not_accumulate_or_change_draft(self):
+        w = self.w
+        initial = w.viewer.document().defaultFont().pointSize()
+        w.zoom(2)
+        for _ in range(2):
+            w.edit_button.click()
+            w.view_button.click()
+            self.assertEqual(w.viewer.document().defaultFont().pointSize(), initial + 2)
+        w.zoom(0)
+        self.assertEqual(w.viewer.document().defaultFont().pointSize(), initial)
+        self.assertFalse(w.dirty)
+
+    def test_theme_is_local_and_persistent(self):
+        from PyQt6.QtCore import QSettings
+        from PyQt6.QtGui import QPalette
+        import appearance
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        path = str(self.path.with_suffix(".ini"))
+        with patch.object(appearance, "preferences", side_effect=lambda: QSettings(path, QSettings.Format.IniFormat)):
+            dialog = appearance.Appearance(self.w)
+            dialog.mode.setCurrentText("Dark")
+            dialog.save()
+            self.assertLess(self.app.palette().base().color().lightness(), 100)
+            dialog = appearance.Appearance(self.w)
+            self.assertEqual(dialog.mode.currentText(), "Dark")
+            with patch("appearance.QColorDialog.getColor", return_value=appearance.QColor("#cf7860")):
+                dialog.pick(3)
+            dialog.save()
+            self.app.setPalette(QPalette())
+            appearance.apply()
+            self.assertEqual(self.app.palette().highlight().color().name(), "#cf7860")
+        self.assertFalse(self.w.dirty)
+
+    def test_autosave_preserves_editor_and_disables_after_failure(self):
+        w = self.w
+        w.edit_button.click()
+        w.editor.visual.insertPlainText("draft")
+        self.assertFalse(w.autosave_timer.isActive())
+        w.actions_by_name["Autosave"].trigger()
+        self.assertTrue(w.autosave_timer.isActive())
+        w.autosave()
+        self.assertFalse(w.dirty)
+        self.assertTrue(w.edit_button.isChecked())
+        self.assertEqual(vault.unpack(self.path.read_bytes())["pages"][self.root]["body"], "draft")
+        w.editor.visual.insertPlainText(" retained")
+        self.path.write_bytes(b"external")
+        with patch("wiki.message"):
+            w.autosave()
+        self.assertTrue(w.dirty)
+        self.assertFalse(w.actions_by_name["Autosave"].isChecked())
+        self.assertEqual(w.editor.source(), "draft retained")
+
+    def test_context_menu_preserves_selection_and_targets_clicked_table(self):
+        from PyQt6.QtGui import QContextMenuEvent
+        w = self.w
+        w.show()
+        w.editor.load("Before\n\n| Item |\n| --- |\n| Value |", {})
+        with patch.object(w.editor, "_confirm", return_value=True):
+            w.edit_button.click()
+        self.app.processEvents()
+        edit = w.editor.visual
+
+        def right_click(word):
+            cursor = edit.document().find(word)
+            cursor.setPosition(cursor.selectionStart() + 1)
+            pos = edit.cursorRect(cursor).center()
+            with patch.object(wiki.QMenu, "exec", lambda menu, point: menus.append(menu)):
+                edit.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos))
+            return {a.text(): a for a in menus[-1].actions()}
+
+        menus = []
+        edit.setTextCursor(edit.document().find("Before"))
+        actions = right_click("Before")
+        self.assertNotIn("Edit table", actions)
+        with patch("wiki.services.ai", return_value=None) as ai:
+            actions["AI chat"].trigger()
+            self.assertEqual(ai.call_args.args[1], "Before")
+        table_menu = right_click("Value")["Edit table"].menu()
+        next(a for a in table_menu.actions() if a.text() == "Row below").trigger()
+        self.assertEqual(edit.textCursor().currentTable().rows(), 3)
+
+    def test_tree_menu_respects_cancel_before_acting_on_another_page(self):
+        w = self.w
+        w.add_page("Child", "", self.root)
+        child = w.current
+        w.show()
+        self.app.processEvents()
+        w.editor.insert("draft")
+        pos = w.tree.visualItemRect(w.nodes[self.root]).center()
+        with patch.object(wiki.QMenu, "exec", lambda menu, point: menu.actions()[-1]), \
+                patch("wiki.message", return_value=wiki.B.Cancel) as prompt:
+            w.tree_menu(pos)
+        prompt.assert_called_once()
+        self.assertEqual(w.current, child)
+        self.assertTrue(w.dirty)
+
+    def test_settings_checks_follow_saved_state_not_cancelled_actions(self):
+        w = self.w
+        indexing = w.actions_by_name["Text indexing"]
+        encryption = w.actions_by_name["Encryption"]
+        with patch("wiki.message", return_value=wiki.B.Yes):
+            indexing.trigger()
+        self.assertTrue(indexing.isChecked())
+        with patch("wiki.message", return_value=wiki.B.Cancel):
+            indexing.trigger()
+        self.assertTrue(indexing.isChecked())
+        with patch.object(w, "ask_password", return_value=None):
+            encryption.trigger()
+        self.assertFalse(encryption.isChecked())
+        self.assertTrue(w.commit(dict(w.data, index=False), password="temporary"))
+        self.assertTrue(encryption.isChecked())
+        self.assertFalse(indexing.isChecked())
+
+    def test_failed_save_retains_edit(self):
+        self.w.editor.insert("draft")
+        self.path.write_bytes(b"external")
+        with patch("wiki.message") as report:
+            self.assertFalse(self.w.save())
+            report.assert_called_once()
+        self.assertTrue(self.w.dirty)
+        self.assertIn("draft", self.w.editor.source())
+        self.assertEqual(self.path.read_bytes(), b"external")
+
+    def test_encrypted_wiki_backup_import_keeps_links_and_files(self):
+        w = self.w
+        source = self.path.with_name("notes.txt")
+        source.write_bytes(b"reading list")
+        w.upload(True, [str(source), str(source)])
+        w.add_page("References", f"[Home](wiki:{self.root})", self.root)
+        self.assertTrue(w.commit(dict(w.data), password="test password"))
+        original = vault.unpack(self.path.read_bytes(), "test password")
+        backup = self.path.with_suffix(".zip")
+        destination = self.path.with_name("imported.wiki")
+        with patch("wiki.message", return_value=wiki.B.Ok), patch("wiki.target", return_value=backup):
+            w.export()
+        with patch.object(wiki.QFileDialog, "getOpenFileName", return_value=(str(backup), "")), \
+                patch("wiki.target", return_value=destination), patch.object(w, "ask_password", return_value=""):
+            w.open(True)
+        self.assertEqual(w.path, destination)
+        self.assertNotEqual(original["id"], w.data["id"])
+        self.assertEqual(original["pages"], w.data["pages"])
+        self.assertEqual(original["files"], w.data["files"])
+        self.assertEqual(len(w.data["files"]), 2)
