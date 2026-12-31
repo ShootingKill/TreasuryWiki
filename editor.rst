@@ -13,13 +13,15 @@ Undo (Ctrl+Z) and redo (Ctrl+Y) belong to each editing surface. Switching modes 
 Format text and align images
 ----------------------------
 
-Select text and right-click > Format, or use the toolbar. In Visual, choose an installed font and a size from 6 to 144 pt. U toggles underline, A changes text colour, Mark highlights, and the two x buttons apply superscript or subscript.
+Select text and right-click > Format, or use the toolbar above the editor. The first menu sets Normal text, a heading or Quote for whole lines, and shows the style at the cursor. B, I, U and the two list buttons sit beside it. Link adds a page or web link; Insert adds an image, table, infobox, reference or symbol. An Edit table menu appears while the cursor is in a table. If the window is narrow, the arrow at the end of the row holds the rest.
+
+More holds font and size (choose an installed font and 6 to 144 pt), text colour, highlight, strikethrough, code, superscript, subscript, alignment and indentation. Underline, font, colours, superscript, subscript, alignment and indentation are available in Visual only.
 
 Highlighted buttons and menu checkmarks show active formatting at the cursor. Click an active style again to turn it off. Superscript and subscript replace each other. In Markdown, inline buttons insert markup rather than switching typing modes.
 
-The heading, list and Quote buttons work on whole lines in both editors: press once to apply and again to remove. They are greyed out in Visual inside table cells, infoboxes and code blocks, which cannot hold that formatting.
+The heading and Quote choices and the list buttons work on whole lines in both editors: choose once to apply and again to remove, or choose Normal text to clear a heading or quote. They are greyed out in Visual inside table cells, infoboxes and code blocks, which cannot hold that formatting.
 
-To align text, click its paragraph and choose Align > Left, Center or Right. An image follows its paragraph. Put the image on its own line in a separate paragraph to center it independently.
+To align text, click its paragraph and choose More > Align > Left, Center or Right. An image follows its paragraph. Put the image on its own line in a separate paragraph to center it independently.
 
 To resize an image, point at it in Visual and drag the square in its bottom-right corner. The proportions stay the same, Esc cancels the drag and Ctrl+Z undoes it. This works in text, tables and infoboxes; an infobox widens to fit a larger picture. Right-click a resized image and choose Reset image size to restore it. Canvas pictures cannot be resized this way.
 
@@ -37,7 +39,7 @@ For an ordinary paragraph, use Indent (Ctrl+]) or Outdent (Ctrl+[) in Visual. Th
 Insert links and images
 -----------------------
 
-For a page link, select the words to display, press Ctrl+K and choose an existing page. Without a selection, the page title becomes the label. Follow the link in View or Visual. The list below a page shows backlinks, broken links, attachments and related pages (other pages that share at least one tag with the current page).
+For a page link, select the words to display, press Ctrl+K and choose an existing page. Without a selection, the page title becomes the label. Follow the link in View or Visual. The "Linked pages and files" list below a page shows backlinks, broken links, attachments and related pages (other pages that share at least one tag with the current page). It is hidden when there is nothing to list.
 
 For a website, select a phrase in one paragraph. Choose Web link (Ctrl+Shift+K) or right-click > Insert > Web link. Enter a full HTTPS or HTTP address. Click the linked words in View or Visual, check the destination and choose Open to launch your browser. Pasting an address alone leaves it as text.
 
@@ -79,10 +81,24 @@ In Edit, place the cursor after a statement and choose Reference (Ctrl+Shift+R) 
 
 In View, references become numbered markers and a References section is added at the end of the page. Numbers follow their order on the page. Click a marker to jump to its entry and click the arrow beside the entry to return. A reference must stay within one paragraph; text inside code is left unchanged.
 
+Cite from your library
+----------------------
+
+In Edit, place the cursor and choose Insert > Citation from library (Ctrl+Shift+C). Filter by author, title or year, select one or more records and choose Cite. A marker such as {{cite:Smith2020-1a2b3c}} appears. Records come from Library > Research, including BibTeX import.
+
+In View and in PDF export, citations are numbered with your other references and listed in full under References. Citing the same record again reuses its number, and the list updates when you edit the record. Leave the code after the dash unchanged; it is what finds the record. A missing record is shown as missing.
+
+Check spelling
+--------------
+
+Misspelled words get a red wavy underline in Visual and Markdown. Right-click one for suggestions, Add to dictionary or Ignore. Ignore lasts until you close the app; added words are kept on this computer. Turn checking off with View > Spell check.
+
+Checking is English only, accepts British and American spellings, and runs on this computer. Code, links and words with capitals inside them, such as DNA, are skipped. It does not check grammar. Names it does not know are underlined until you add them.
+
 Browse the table of contents
 -----------------------------
 
-In View, a page with two or more headings shows an expandable table of contents above the page text. Expand or collapse branches with the arrows, and click a heading to jump straight to it. The list hides automatically while editing or when a page has zero or one headings.
+In View, a page with two or more headings shows an expandable table of contents beside the page text. Expand or collapse branches with the arrows, and click a heading to jump straight to it. The list hides automatically while editing or when a page has zero or one headings.
 
 Fold sections while reading
 ----------------------------
@@ -147,3 +163,5 @@ Keyboard shortcuts
 * [[ while editing: link a page.
 * Ctrl+M: math, Greek, arrow and writing symbols.
 * Ctrl+F in the wiki: search saved pages. Ctrl+Shift+J: AI chat.
+* Ctrl+P: quick open a page. Alt+Left and Alt+Right: back and forward.
+* Ctrl+Shift+C: cite from the library.

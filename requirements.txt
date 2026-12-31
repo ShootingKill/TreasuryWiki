@@ -5,3 +5,4 @@ defusedxml>=0.7
 requests>=2.32
 google-auth-oauthlib>=1.2
 keyring>=25
+pyspellchecker>=0.8

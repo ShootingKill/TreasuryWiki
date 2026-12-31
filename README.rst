@@ -13,10 +13,24 @@ One .wiki file holds your pages, history, attachments and research library. You 
 
 Keep this guide open while you work. Press Ctrl+F in Help to search all topics, for example "delete table" or "Gemini". Clear the search box to browse again.
 
+Show or hide the side bar
+-------------------------
+
+The « button left of View hides the side bar with search, the page list and tags, giving the page more room. Choose » to bring it back, or use View > Side bar (Ctrl+\\). The app remembers your choice on this computer. Ctrl+F and Ctrl+L show the side bar again for that moment.
+
+Find your way around
+--------------------
+
+Press Ctrl+P, type part of a page name and press Enter to open it. Use the arrow keys to pick another match. ‹ and › beside View, or Alt+Left and Alt+Right, go back and forward through pages you visited.
+
+The app reopens the wiki you used last, asking for its password if it has one. Turn this off with Wiki > Reopen last wiki.
+
 Organize pages and tags
 -----------------------
 
 Use Ctrl+N for a top-level page or Ctrl+Alt+N for a child of the current page. Expand a branch using its arrow. Ctrl+L focuses the tree; Enter opens a page.
+
+Drag a page onto another in the page list to move it beneath that page, or drag it to empty space for the top level, then confirm. Its subpages move with it. Dragging changes where a page sits, not the order of pages.
 
 You can also right-click in the page list. Empty space offers New page and New canvas at the top level. A page offers those too, plus New child and New child canvas beneath it.
 
@@ -66,7 +80,7 @@ Search pages and files
 
 Press Ctrl+F in the wiki. Enter part of a title or phrase and press Enter. Search checks saved page titles and Markdown, file names and indexed text. It ignores capitalization.
 
-Select a branch to include that page and its descendants. Click tags to require all of them. Each selected tag stays highlighted when you move focus away. Click a tag again to deselect it. Leave the search text empty to list pages matching your filters. Choose Clear to reset.
+Choose Filters beside the search box to narrow a search. Select a branch to include that page and its descendants. Click tags to require all of them. Each selected tag stays highlighted when you move focus away. Click a tag again to deselect it. The button shows how many filters are on, even when closed. Leave the search text empty and choose Search to list pages matching your filters. Choose Clear to reset.
 
 Double-click a match or press Enter. For a file, choose Open extracted text if available, or Save a copy. To replace words on one page instead, use Ctrl+Alt+F in Edit.
 
@@ -124,6 +138,13 @@ Choose the copy that fits your purpose:
 * Wiki > Import backup reads that ZIP into a new wiki. Choose a new filename and password. Do not unpack or rearrange the ZIP first.
 
 Recovery copies and imports have their own Drive identity. To continue the same Drive history on a second PC, copy the closed original .wiki file instead.
+
+Export as Markdown
+------------------
+
+Wiki > Export as Markdown writes every page as an ordinary .md file into a new folder that you choose a place for. Obsidian and other Markdown apps can open it. A page with subpages becomes a folder containing a note of the same name. Attachments go in an attachments folder, tags into each note's properties, and library records into references.bib.
+
+Infoboxes become tables, references and citations become footnotes, highlights use ==marks== and canvases become pictures. Text colours, fonts, alignment and dragged sizes are left out. Revisions and the recycle bin are not included, and the exported files are not encrypted. Nothing existing is overwritten. This is a way out to other apps, not a backup: keep using Export backup for that.
 
 Recover after a save failure
 ----------------------------

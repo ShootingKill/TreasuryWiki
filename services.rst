@@ -33,7 +33,27 @@ Highlight a passage in View or Edit and right-click > AI chat. Your selection st
 
 Leave the question blank for a summary, or ask a specific question such as "Which terms need a definition?" Review the provider, model, instructions, source names and content before sending.
 
-Check the answer and its references. Approve and insert latest answer adds only the last reply. In View, it appends to the page in Markdown. In Edit, insertion replaces selected text or uses the cursor. Save the page when ready. If autosave is on, the edit can be saved automatically.
+Check the answer and its references. Approve and insert latest answer adds only the last reply. In View, it appends to the page in Markdown. In Edit, insertion replaces selected text or uses the cursor. If Review visual conversion appears and you choose Cancel, the answer is added at the end of the page in Markdown instead, so it is not lost. Save the page when ready. If autosave is on, the edit can be saved automatically.
+
+Ask your whole wiki
+-------------------
+
+Choose Library > Ask your wiki and type a question. The app picks up to eight relevant pages on this computer and ticks them; tick or untick any before sending. Indexed files can be ticked too. Choose Review && send and check exactly what will be sent.
+
+The answer links to the pages it used. Click a link to read that page; the window stays open. Save answer as a page keeps it, marked as an unverified AI answer. Each question is independent: follow-ups do not remember earlier answers. Closing the window keeps the last answer until you open another wiki or quit.
+
+Pages are picked by matching words, so a page that uses different words from your question can be missed. Tick it yourself. Long pages are shortened to 12,000 characters. Saved text is sent, not unsaved edits. Check claims against the linked pages.
+
+Get suggested edits
+-------------------
+
+Choose Library > Suggest edits (Ctrl+Shift+E), or select text and right-click > AI edits. Fix spelling and grammar, Shorten and Make clearer fill in the request for you. To update a page from a paper, turn on Library > Text indexing, attach the paper, then tick it as a source. Choose Review && send and check what will be sent.
+
+The AI proposes separate changes; removed words are red and added words green. Untick any you do not want, then choose Apply. Text outside the changes stays exactly as it was. A change that would drop a picture, link, reference or formatting tag starts unticked. Changes whose original text cannot be found exactly once are skipped and listed.
+
+Choose Back to return without applying; Show suggestions opens them again until you close the Suggest edits window. Applied changes appear in Markdown, where Ctrl+Z undoes them all at once. They are not saved until you press Ctrl+S or autosave runs. No "AI draft" label is added.
+
+With a selection, only that passage (or the paragraph showing it) is normally sent, plus any ticked sources. If it cannot be located, the whole page is sent and the window says so. A quoted passage from a source does not prove it was quoted correctly, so check facts against the source.
 
 Protect chat privacy
 --------------------
@@ -62,6 +82,15 @@ Link a paper and insert a citation
 4. To cite a record, select it in the local library, choose Preview citation, check the DOI or URL and choose Save library and insert citation. Review the page before saving.
 
 A citation identifies a source. It does not verify an AI-generated claim.
+
+To have a numbered reference list made for you, put the cursor in your page and choose Insert > Citation from library instead. See "Cite from your library" in Editing pages.
+
+Import and export BibTeX
+------------------------
+
+In Research, Import BibTeX adds the references in a .bib file, such as one exported from Zotero. Records with a DOI, or title and year, already in your library are skipped. Choose Save library to keep them.
+
+Export BibTeX writes the selected records, or the whole library when none are selected. Only title, authors, year, journal, DOI and link are kept; abstracts, volumes, pages and other fields are not imported.
 
 Compare papers with AI
 ----------------------

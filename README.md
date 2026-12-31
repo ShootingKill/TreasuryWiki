@@ -26,7 +26,9 @@ py -m venv .venv
 ```
 
 For later launches, only run the last command. No database server or
-online account is required to create, read, edit or search pages.
+online account is required to create, read, edit or search pages. After
+downloading a newer version, run the `pip install` command again so new
+packages such as the spelling dictionary are installed.
 
 ### Windows installer (when available)
 
@@ -102,7 +104,8 @@ Infoboxes are stored between `<!--wiki:infobox=Left-->` (or `Right`) and a
 closing `<!--/wiki-->` on its own line. Each line inside is an image, a
 `Key: Value` row, or a full-width sentence (prefixed `: ` if it would
 otherwise split at a colon). References are written inline as
-`{{ref: text}}`. A canvas is a `wiki-canvas` fenced code block holding a JSON
+`{{ref: text}}`, and citations of library records as
+`{{cite:Name2020-1a2b3c}}`, where the part after the dash starts the record ID. A canvas is a `wiki-canvas` fenced code block holding a JSON
 list of items (`canvas.py` defines the fields). The archive version is still 1;
 earlier releases show these as plain text or code.
 

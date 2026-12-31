@@ -57,7 +57,7 @@ class EditorTests(unittest.TestCase):
     def test_format_selection_and_switch(self):
         for mode in (0, 1):
             for action, markup in (
-                ("Heading", "# sample"), ("Bold", "**sample**"), ("Italic", "*sample*"),
+                ("Heading 1", "# sample"), ("Bold", "**sample**"), ("Italic", "*sample*"),
                 ("Heading 2", "## sample"), ("Heading 3", "### sample"), ("Strike", "~~sample~~"),
                 ("Bullets", "- sample"), ("Numbered", "1. sample"), ("Quote", "> sample"),
                 ("Code", "`sample`"), ("Table", "sample\n\n| Column A |"),
@@ -186,7 +186,7 @@ class EditorTests(unittest.TestCase):
         visual.setTextCursor(visual.document().find("value"))
         sup = editor.style_actions["Superscript"]
         sub = editor.style_actions["Subscript"]
-        editor.styles.widgetForAction(sup).click()
+        sup.trigger()
         self.assertTrue(sup.isChecked())
         sub.trigger()
         self.assertTrue(sub.isChecked())
@@ -674,6 +674,26 @@ class EditorTests(unittest.TestCase):
         visual.insertPlainText("Title")
         self.assertEqual(visual.textCursor().charFormat().fontWeight(), 700)
         self.assertEqual(self.w.source(), "# Title")
+
+    def test_one_toolbar_row_offers_styles_and_shows_table_tools_only_in_tables(self):
+        self.dialog.return_value = QMessageBox.StandardButton.Ok
+        self.w.load("## Head\n\n> said\n\nSome **bold** words\n\n| A |\n| --- |\n| cell |", {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = self.w.visual
+        for word, style in (("Head", "Heading 2"), ("said", "Quote"), ("words", "Normal text")):
+            visual.setTextCursor(visual.document().find(word))
+            self.assertEqual(self.w.style_button.text(), f"{style} ▾")
+            self.assertFalse(self.w.table_tools.isVisible())
+            self.w.format_actions["Normal"].trigger()
+        self.assertTrue(self.w.source().startswith("Head\n\nsaid\n\nSome **bold** words"), self.w.source())
+        visual.setTextCursor(visual.document().find("cell"))
+        self.assertTrue(self.w.table_tools.isVisible())
+        self.assertFalse(self.w.style_button.isEnabled())
+        self.w.tabs.setCurrentIndex(Editor.MARKDOWN)
+        self.assertFalse(self.w.table_tools.isVisible() or self.w.style_actions["Underline"].isVisible())
+        self.w.load("> ## Quoted head", {})
+        self.w.format_actions["Normal"].trigger()
+        self.assertEqual(self.w.source(), "Quoted head")
 
     def test_line_toggles_are_unavailable_in_table_cells(self):
         self.dialog.return_value = QMessageBox.StandardButton.Ok

@@ -71,6 +71,67 @@ class DesktopTests(unittest.TestCase):
         w.result_open(hit)
         self.assertEqual(w.title.text(), "Chemistry")
 
+    def test_reading_shows_a_heading_and_tag_labels_and_editing_shows_fields(self):
+        w = self.w
+        w.add_page("Stars", "Text.", self.root)
+        w.edit_button.click()
+        self.assertFalse(w.title.isHidden() or w.tags.isHidden())
+        self.assertTrue(w.heading.isHidden() and w.chips.isHidden())
+        w.title.setText("Bright stars")
+        w.tags.setText(" science, , sky ")
+        w.modified()
+        w.view_button.click()
+        self.assertTrue(w.title.isHidden() and w.tags.isHidden())
+        self.assertEqual(w.heading.text(), "Bright stars")
+        self.assertEqual(w.chips.tags, ["science", "sky"])
+
+    def test_side_bar_hides_and_is_remembered_and_find_brings_it_back(self):
+        import appearance
+        from PyQt6.QtCore import QSettings
+        path = str(self.path.with_suffix(".ini"))
+        w = self.w
+        with patch.object(appearance, "preferences", side_effect=lambda: QSettings(path, QSettings.Format.IniFormat)):
+            w.side_button.click()
+            self.assertTrue(w.side.isHidden())
+            self.assertFalse(w.actions_by_name["Side bar"].isChecked())
+            other = wiki.Wiki()
+            self.addCleanup(other.deleteLater)
+            self.assertTrue(other.side.isHidden())
+        w.actions_by_name["Find"].trigger()
+        self.assertFalse(w.side.isHidden())
+
+    def test_linked_list_hides_when_empty_and_filters_show_their_count(self):
+        w = self.w
+        w.add_page("Alone", "[gone](wiki:" + "f" * 32 + ")", "")
+        self.assertEqual(w.related.item(0).text(), "Broken page link: gone")
+        w.add_page("Empty", "", "")
+        self.assertTrue(w.linked.isHidden())
+        w.edit_button.click()
+        w.tags.setText("science")
+        w.modified()
+        self.assertTrue(w.save())
+        self.assertTrue(w.filter_panel.isHidden())
+        w.filters.item(0).setSelected(True)
+        self.assertEqual(w.filters_button.text(), "Filters (1)")
+        w.clear_search()
+        self.assertEqual(w.filters_button.text(), "Filters")
+
+    def test_accepted_suggestions_are_one_undo_step_from_view(self):
+        w = self.w
+        w.add_page("Notes", "Teh cat.\n\nTeh dog.", "")
+        with patch("wiki.suggest.edit", return_value="The cat.\n\nThe dog.") as edit:
+            w.suggest_edits("Fix spelling")
+        self.assertEqual(edit.call_args.args[1], "Teh cat.\n\nTeh dog.")
+        self.assertEqual(edit.call_args.args[4], "Fix spelling")
+        self.assertEqual(w.editor.source(), "The cat.\n\nThe dog.")
+        self.assertTrue(w.dirty)
+        self.assertFalse(w.editor.isHidden())
+        w.editor.raw.undo()
+        self.assertEqual(w.editor.source(), "Teh cat.\n\nTeh dog.")
+        with patch("wiki.suggest.edit", return_value=None):
+            w.suggest_edits()
+        self.assertEqual(w.editor.source(), "Teh cat.\n\nTeh dog.")
+
     def test_table_of_contents_jumps_to_heading_and_hides_when_sparse(self):
         w = self.w
         body = "# Overview\n\nIntro text.\n\n## Details\n\nMore text.\n\n## Notes\n\nFinal text."
@@ -450,7 +511,7 @@ class DesktopTests(unittest.TestCase):
         w.add_page("Linked", f"[Galaxy](wiki:{galaxy})", "")
         w.navigate(galaxy)
         rows = [w.related.item(i).text() for i in range(w.related.count())]
-        self.assertEqual([r.split(" [")[0] for r in rows], ["Page: Linked", "Mention: Diary"])
+        self.assertEqual([r.split("\n")[0] for r in rows], ["Page: Linked", "Mention: Diary"])
         preview = w.page_preview(galaxy)
         self.assertIn("<b>Galaxy</b>", preview)
         self.assertIn("A huge system of stars.", preview)
@@ -621,6 +682,7 @@ class DesktopTests(unittest.TestCase):
         tags = self.w.filters
         tags.addItems(["science", "exam", "notes"])
         self.w.show()
+        self.w.filters_button.setChecked(True)  # The tag list starts behind the Filters button.
         for interface in ("Classic", "Soft"):
             with self.subTest(interface=interface), patch.object(appearance, "preferences", return_value=settings):
                 settings.setValue("interface", interface)

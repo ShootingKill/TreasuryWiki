@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 from time import monotonic
@@ -15,12 +16,13 @@ from keyring.errors import KeyringError
 import requests
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QSpinBox,
     QVBoxLayout, QWidget,
 )
 
 import ai_settings
+import citations
 
 __all__ = ["research", "ai"]
 
@@ -339,7 +341,7 @@ class _Dialog(QDialog):
         self.report = ""
         self.details = _button(layout, "Debug details", self.show_details)
         self.details.hide()
-        _button(layout, "Cancel", self.reject)
+        self.close_button = _button(layout, "Cancel", self.reject)
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.key.setPlaceholderText("API key — blank uses this provider’s saved key")
@@ -349,6 +351,56 @@ class _Dialog(QDialog):
         self.cancelled = Event()
         self.finished.connect(self._stop)
         self.value = None
+
+    def add_provider(self):
+        """Provider, model and key fields, starting from the provider used last."""
+        self.provider = QComboBox()
+        self.provider.addItems(list(_AI))
+        self.provider.setCurrentIndex(-1)
+        self.provider.setPlaceholderText("Choose provider")
+        self.model = QLineEdit()
+        self.model.setPlaceholderText("Provider model ID")
+        self.provider.currentIndexChanged.connect(self.reset_provider)
+        for widget in (self.provider, self.model, self.key, self.remember):
+            self.form.addWidget(widget)
+        remembered = ai_settings.preferences().value("provider", "", type=str)
+        if remembered in _AI:
+            self.provider.setCurrentText(remembered)
+
+    def reset_provider(self):
+        self.key.clear()
+        provider = self.provider.currentText()
+        self.model.setText(ai_settings.preferences().value(f"model/{provider}", "", type=str))
+        self.remember.setChecked(False)
+
+    def send_ai(self, payload, preview, options, callback):
+        """Show exactly what will be sent; once confirmed, call the provider in the background."""
+        provider, model = self.provider.currentText(), payload["model"]
+        tuned = []
+        if options["effort"]:
+            payload["reasoning_effort"] = options["effort"]
+            tuned.append(f"thinking effort {options['effort']}")
+        if options["length"]:
+            payload["max_completion_tokens"] = options["length"]
+            tuned.append(f"reply limit {options['length']} tokens")
+        if options["creativity"] >= 0:
+            payload["temperature"] = round(options["creativity"], 1)
+            tuned.append(f"creativity {payload['temperature']}")
+        tuned = ", ".join(tuned) or "model defaults"
+        if not _review(self, "Review AI request",
+                       f"Send to {provider} ({model}) at {_AI[provider]}?\nSettings: {tuned}.",
+                       preview, "Send to " + provider):
+            return False
+        store = ai_settings.preferences()
+        store.setValue("provider", provider)
+        store.setValue(f"model/{provider}", model)
+        self.context = [("Provider", provider), ("Model ID", _scrub(model, self.key.text().strip())),
+                        ("Address", _AI[provider]),
+                        ("API key", "typed in this window" if self.key.text().strip() else "saved one"),
+                        ("Settings", f"{tuned}, wait {options['wait']} seconds")]
+        self.run_job(partial(_answer, provider, payload, self.credentials(), self.cancelled, options["wait"]),
+                     callback)
+        return True
 
     def _stop(self):
         self.cancelled.set()
@@ -507,7 +559,57 @@ class _Research(_Dialog):
         _button(row, "Save library", lambda: self.save(""))
         _button(row, "Preview citation", self.cite)
         _button(row, "Ask AI about library", partial(self.ask_ai, self.library))
+        row = QHBoxLayout()
+        self.form.addLayout(row)
+        _button(row, "Import BibTeX…", self.import_bibtex)
+        _button(row, "Export BibTeX…", self.export_bibtex)
         self.refresh()
+
+    def import_bibtex(self):
+        name = QFileDialog.getOpenFileName(self, "Import BibTeX", "", "BibTeX (*.bib);;All files (*)")[0]
+        if not name:
+            return
+        try:
+            path = Path(name)
+            if path.stat().st_size > 5_000_000:
+                raise ValueError("The file is larger than 5 MB.")
+            found = citations.parse_bibtex(path.read_text(encoding="utf-8-sig", errors="replace"))
+        except (OSError, ValueError) as exc:
+            self.status.setText(f"Could not import: {exc}")
+            return
+
+        def identity(record):
+            return (record.get("doi", "").casefold()
+                    or (record.get("title", "").casefold(), record.get("year", "")))
+
+        known = {identity(record) for record in self.records.values()}
+        added = 0
+        for record in found:
+            if identity(record) not in known:
+                known.add(identity(record))
+                self.records[uuid4().hex] = dict(record, provider="BibTeX import")
+                added += 1
+        self.refresh()
+        skipped = len(found) - added
+        self.status.setText(f"{added} record(s) added, {skipped} already in the library. Choose Save library to "
+                            "keep them." if found else "No references were found in that file.")
+
+    def export_bibtex(self):
+        rows = {index.row() for index in self.library.selectedIndexes()}
+        chosen = {rid: record for row, (rid, record) in enumerate(self.records.items()) if not rows or row in rows}
+        if not chosen:
+            self.status.setText("The library is empty.")
+            return
+        name = QFileDialog.getSaveFileName(self, "Export BibTeX", "references.bib", "BibTeX (*.bib)")[0]
+        if not name:
+            return
+        try:
+            Path(name).write_text(citations.to_bibtex(chosen), encoding="utf-8")
+        except OSError as exc:
+            self.status.setText(f"Could not export: {exc}")
+            return
+        which = "selected" if rows else "all"
+        self.status.setText(f"Exported {which} {len(chosen)} record(s).")
 
     def ask_ai(self, listing):
         rows = sorted(index.row() for index in listing.selectedIndexes())
@@ -607,15 +709,7 @@ class _Assistant(_Dialog):
         super().__init__(parent, "AI chat")
         self.history = []
         self.resize(740, 720)
-        self.provider = QComboBox()
-        self.provider.addItems(list(_AI))
-        self.provider.setCurrentIndex(-1)
-        self.provider.setPlaceholderText("Choose provider")
-        self.model = QLineEdit()
-        self.model.setPlaceholderText("Provider model ID")
-        self.provider.currentIndexChanged.connect(self.reset_provider)
-        for widget in (self.provider, self.model, self.key, self.remember):
-            self.form.addWidget(widget)
+        self.add_provider()
         self.history_note = _label("")
         self.form.addWidget(self.history_note)
         self.inputs = []
@@ -646,9 +740,6 @@ class _Assistant(_Dialog):
         self.approve = _button(row, "Approve and insert latest answer", self.insert)
         self.approve.setEnabled(False)
         self.apply_options()
-        remembered = ai_settings.preferences().value("provider", "", type=str)
-        if remembered in _AI:
-            self.provider.setCurrentText(remembered)
 
     def apply_options(self):
         self.options = ai_settings.load()
@@ -679,12 +770,6 @@ class _Assistant(_Dialog):
         for i in range(self.listing.count()):
             self.listing.item(i).setCheckState(Qt.CheckState.Unchecked)
 
-    def reset_provider(self):
-        self.key.clear()
-        provider = self.provider.currentText()
-        self.model.setText(ai_settings.preferences().value(f"model/{provider}", "", type=str))
-        self.remember.setChecked(False)
-
     def add_source(self, name, text, checked):
         self.inputs.append({"name": name, "text": text})
         self.listing.addItem(name)
@@ -709,38 +794,16 @@ class _Assistant(_Dialog):
             *earlier,
             {"role": "user", "content": json.dumps(prompt, ensure_ascii=False, indent=2)},
         ]}
-        tuned = []
-        if options["effort"]:
-            payload["reasoning_effort"] = options["effort"]
-            tuned.append(f"thinking effort {options['effort']}")
-        if options["length"]:
-            payload["max_completion_tokens"] = options["length"]
-            tuned.append(f"reply limit {options['length']} tokens")
-        if options["creativity"] >= 0:
-            payload["temperature"] = round(options["creativity"], 1)
-            tuned.append(f"creativity {payload['temperature']}")
-        tuned = ", ".join(tuned) or "model defaults"
         preview = "\n\n".join(message["role"] + ":\n" + message["content"]
                               for message in payload["messages"])
-        if not _review(self, "Review AI request",
-                       f"Send to {provider} ({model}) at {_AI[provider]}?\nSettings: {tuned}.",
-                       preview, "Send to " + provider):
+        if not self.send_ai(payload, preview, options, self.show_draft):
             return
-        store = ai_settings.preferences()
-        store.setValue("provider", provider)
-        store.setValue(f"model/{provider}", model)
         names = ", ".join(_escape(item["name"]) for item in chosen)
         self.sent_question = prompt["task"]
         self.attribution = (f"**AI draft ({provider}) — claims and citations unverified.** "
                             f"Sources this turn: {names or 'none'}. "
                             f"Earlier chat turns supplied: {len(earlier) // 2}.")
         self.approve.setEnabled(False)
-        self.context = [("Provider", provider), ("Model ID", _scrub(model, self.key.text().strip())),
-                        ("Address", _AI[provider]),
-                        ("API key", "typed in this window" if self.key.text().strip() else "saved one"),
-                        ("Settings", f"{tuned}, wait {options['wait']} seconds")]
-        self.run_job(partial(_answer, provider, payload, self.credentials(), self.cancelled, options["wait"]),
-                     self.show_draft)
 
     def show_draft(self, reply):
         content, cut = reply

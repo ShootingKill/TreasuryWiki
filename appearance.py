@@ -18,6 +18,7 @@ SOFT = """
 QMainWindow, QDialog { font-family: "Segoe UI"; }
 QToolBar { border: none; spacing: 3px; padding: 3px; }
 QToolBar::separator { width: 6px; }
+QToolBarExtension { qproperty-icon: none; qproperty-text: "»"; min-width: 14px; }
 QPushButton, QToolButton, QTabBar::tab {
     border: 1px solid transparent; border-radius: 7px;
     background: palette(button); padding: 5px 8px;

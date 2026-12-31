@@ -1,32 +1,40 @@
 """Desktop entry point."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import date, datetime
 import difflib
 from functools import partial
 import html
+from importlib.util import find_spec
 from pathlib import Path
 import re
 import sys
 
-from PyQt6.QtCore import QBuffer, QIODevice, Qt, QTimer
-from PyQt6.QtGui import QAction, QTextCursor
+from PyQt6.QtCore import QBuffer, QEvent, QIODevice, QRect, QSettings, QSize, Qt, QTimer, QUrl
+from PyQt6.QtGui import QAction, QColor, QPainter, QPalette, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
+    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter,
     QTabWidget, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import appearance
+import askwiki
 import board
 import canvas
+import citations
 import documents
 import drive
 from editor import Editor, Viewer, export_pdf, infobox_markdown, plain_text, split_fact
+import exporter
 import graph
+from navigation import PageTree, QuickOpen
 import obsidian
 import services
+import spelling
+import suggest
 import vault
 
 ROLE = Qt.ItemDataRole.UserRole
@@ -36,10 +44,104 @@ BACKUP = "Portable backup (*.zip)"
 PDF = "PDF document (*.pdf)"
 SUFFIXES = {WIKI: ".wiki", BACKUP: ".zip", PDF: ".pdf"}
 LINK = vault.LINK
+TEXT_POINTS = 11  # Page text; Qt's default of 9 pt is small for reading.
+PAGE_WIDTH, CANVAS_WIDTH, CONTENTS_WIDTH = 760, 900, 200
+
+
+class TagChips(QWidget):
+    """A page's tags as small rounded labels that wrap onto more lines."""
+
+    def __init__(self):
+        super().__init__()
+        self.tags = []
+        policy = self.sizePolicy()
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def set_tags(self, tags):
+        self.tags = tags
+        self.setVisible(bool(tags))
+        self.updateGeometry()
+        self.update()
+
+    def _chips(self, width):
+        metrics = self.fontMetrics()
+        x, y, height = 0, 0, metrics.height() + 6
+        for tag in self.tags:
+            size = min(width, metrics.horizontalAdvance(tag) + 20)
+            if x and x + size > width:
+                x, y = 0, y + height + 6
+            yield QRect(x, y, size, height), tag
+            x += size + 6
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return max((rect.bottom() + 1 for rect, _ in self._chips(width)), default=0)
+
+    def sizeHint(self):
+        return QSize(100, self.heightForWidth(max(self.width(), 100)))
+
+    def minimumSizeHint(self):
+        return QSize(40, self.fontMetrics().height() + 6)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for rect, tag in self._chips(self.width()):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.palette().button())
+            painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+            painter.setPen(self.palette().buttonText().color())
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+                             painter.fontMetrics().elidedText(tag, Qt.TextElideMode.ElideRight, rect.width() - 16))
+        painter.end()
 
 
 def fill_template(body, title):
     return body.replace("{{title}}", title).replace("{{date}}", date.today().isoformat())
+
+
+class _CitationDialog(QDialog):
+    """Pick one or more library records to cite."""
+
+    def __init__(self, parent, records):
+        super().__init__(parent)
+        self.setWindowTitle("Insert citation")
+        self.resize(620, 420)
+        layout = QVBoxLayout(self)
+        search = QLineEdit(placeholderText="Filter by author, title or year")
+        layout.addWidget(search)
+        self.listing = QListWidget()
+        self.listing.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        layout.addWidget(self.listing)
+        entries = sorted((record.get("authors", "").casefold(), record.get("year", ""), rid, record)
+                         for rid, record in records.items())
+        for *_, rid, record in entries:
+            label = (f"{record.get('authors') or 'Unknown author'} ({record.get('year') or 'n.d.'}). "
+                     f"{record.get('title') or 'Untitled'}")
+            item = QListWidgetItem(label, self.listing)
+            item.setData(ROLE, rid)
+            item.setToolTip(label)
+        self.listing.setCurrentRow(0)
+
+        def filter_rows(text):
+            words = text.casefold().split()
+            for row in range(self.listing.count()):
+                item = self.listing.item(row)
+                item.setHidden(not all(word in item.text().casefold() for word in words))
+
+        search.textChanged.connect(filter_rows)
+        self.listing.itemDoubleClicked.connect(self.accept)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Cite")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def chosen(self):
+        return [item.data(ROLE) for item in self.listing.selectedItems() if not item.isHidden()]
 
 
 class _InfoboxDialog(QDialog):
@@ -260,6 +362,9 @@ class Wiki(QMainWindow):
         self.setAcceptDrops(True)
         self.actions_by_name = {}
         self.user_guide = None
+        self.session = None  # Device settings for reopening; set when the app starts, not in tests.
+        self.back_pages, self.ahead_pages = [], []
+        self.ask_dialog = None
         self.autosave_timer = QTimer(self)
         self.autosave_timer.setSingleShot(True)
         self.autosave_timer.setInterval(10000)
@@ -283,27 +388,45 @@ class Wiki(QMainWindow):
         home.addStretch()
 
         self.split = QSplitter()
-        side = QWidget()
-        nav = QVBoxLayout(side)
+        self.side = QWidget()
+        nav = QVBoxLayout(self.side)
+        search_row = QHBoxLayout()
         self.query = QLineEdit(placeholderText="Search text, then press Enter")
+        self.query.setClearButtonEnabled(True)
         self.query.returnPressed.connect(self.search)
-        nav.addWidget(self.query)
+        search_row.addWidget(self.query)
+        self.filters_button = QPushButton("Filters")
+        self.filters_button.setCheckable(True)
+        self.filters_button.setToolTip("Show branch and tag filters")
+        search_row.addWidget(self.filters_button)
+        nav.addLayout(search_row)
+        self.filter_panel = QWidget()
+        self.filter_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        filtering = QVBoxLayout(self.filter_panel)
+        filtering.setContentsMargins(0, 0, 0, 0)
         self.scope = QComboBox()
-        nav.addWidget(self.scope)
+        filtering.addWidget(self.scope)
         self.filters = QListWidget()
         self.filters.setObjectName("tagFilters")
         self.filters.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
         self.filters.setMaximumHeight(95)
-        nav.addWidget(QLabel("Require all selected tags"))
-        nav.addWidget(self.filters)
+        filtering.addWidget(QLabel("Require all selected tags"))
+        filtering.addWidget(self.filters)
         row = QHBoxLayout()
         for name, slot in (("Search", self.search), ("Clear", self.clear_search)):
             button = QPushButton(name)
             button.clicked.connect(slot)
             row.addWidget(button)
-        nav.addLayout(row)
+        filtering.addLayout(row)
+        self.filter_panel.hide()
+        self.filters_button.toggled.connect(self.filter_panel.setVisible)
+        # The count shows that a search is being narrowed while the panel is closed.
+        self.filters.itemSelectionChanged.connect(self.count_filters)
+        self.scope.currentIndexChanged.connect(self.count_filters)
+        nav.addWidget(self.filter_panel)
         self.tabs = QTabWidget()
-        self.tree = QTreeWidget()
+        self.tree = PageTree()
+        self.tree.moved.connect(self.move_page)
         self.tree.setObjectName("pageTree")
         self.tree.setHeaderHidden(True)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -322,10 +445,21 @@ class Wiki(QMainWindow):
         self.tag_nodes = {}
         self.tabs.addTab(self.tag_tree, "Tags")
         nav.addWidget(self.tabs)
-        self.split.addWidget(side)
+        self.split.addWidget(self.side)
         self.panel = QWidget()
         page = QVBoxLayout(self.panel)
         modes = QHBoxLayout()
+        self.side_button = QToolButton()
+        self.side_button.clicked.connect(self.toggle_side)
+        modes.addWidget(self.side_button)
+        self.nav_buttons = {}
+        for name, text in (("Back", "‹"), ("Forward", "›")):
+            button = self.nav_buttons[name] = QToolButton()
+            button.setText(text)
+            button.setAccessibleName(name)
+            button.setToolTip(f"{name} (Alt+{'Left' if name == 'Back' else 'Right'})")
+            button.clicked.connect(partial(self.go, -1 if name == "Back" else 1))
+            modes.addWidget(button)
         self.view_button = QPushButton("View")
         self.edit_button = QPushButton("Edit")
         for button, editing, shortcut in ((self.view_button, False, "F6"),
@@ -354,42 +488,96 @@ class Wiki(QMainWindow):
             modes.addWidget(button)
         page.addLayout(modes)
         self.title = QLineEdit(placeholderText="Page title")
-        self.title.setStyleSheet("font-size:22px;font-weight:600")
         self.tags = QLineEdit(placeholderText="Tags, separated by commas")
         for field in (self.title, self.tags):
             field.textEdited.connect(self.modified)
-            page.addWidget(field)
+        self.chips = TagChips()
+        self.heading = QLabel()  # The title when reading; unlike the title field, it wraps.
+        self.heading.setTextFormat(Qt.TextFormat.PlainText)
+        self.heading.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.heading.setWordWrap(True)
+        self.heading.setMinimumWidth(1)
+        self.heading.setStyleSheet("font-size:30px;font-weight:600")
+        self.title.setStyleSheet("font-size:22px;font-weight:600")
         self.editor = Editor()
         self.editor.tabs.setTabVisible(2, False)
         self.viewer = Viewer()
         for surface in (self.viewer, self.editor.visual, self.editor.raw):
+            font = surface.font()
+            font.setPointSizeF(TEXT_POINTS)
+            surface.setFont(font)
             surface.extendMenu.connect(self.page_menu)
             surface.zoomRequested.connect(self.zoom)
         self.viewer.follow.connect(self.navigate)
         self.viewer.preview = self.page_preview
         self.editor.imagesPasted.connect(self.insert_images)
-        self.toc = QTreeWidget()
-        self.toc.setObjectName("tableOfContents")
-        self.toc.setHeaderHidden(True)
-        self.toc.setMaximumHeight(130)
-        self.toc.itemClicked.connect(self.toc_jump)
-        self.toc.hide()
-        page.addWidget(self.toc)
-        page.addWidget(self.viewer, 1)
         self.editor.changed.connect(self.modified)
         self.editor.follow.connect(self.navigate)
         self.editor.pickLink.connect(self.link)
         self.editor.pickImage.connect(self.image)
         self.editor.pickInfobox.connect(self.infobox)
-        page.addWidget(self.editor, 1)
+        self.editor.pickCitation.connect(self.insert_citation)
+        self.toc = QTreeWidget()
+        self.toc.setObjectName("tableOfContents")
+        self.toc.setHeaderHidden(True)
+        self.toc.setWordWrap(True)
+        self.toc.setIndentation(14)
+        self.toc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.toc.itemClicked.connect(self.toc_jump)
+        self.contents = QWidget()
+        self.contents.setFixedWidth(CONTENTS_WIDTH)
+        side_column = QVBoxLayout(self.contents)
+        side_column.setContentsMargins(0, 0, 0, 0)
+        label = QLabel("Contents")
+        label.setStyleSheet("font-weight:600")
+        side_column.addWidget(label)
+        side_column.addWidget(self.toc)
+        self.toc.hide()
+        self.contents.hide()
+        # The page itself: heading, tags, then the text with its contents beside it.
+        self.sheet = QWidget()
+        self.sheet.setObjectName("sheet")
+        self.sheet.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.sheet.installEventFilter(self)
+        sheet = QVBoxLayout(self.sheet)
+        for widget in (self.heading, self.title, self.tags, self.chips):
+            sheet.addWidget(widget)
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        body.addWidget(self.viewer, 1)
+        body.addWidget(self.editor, 1)
+        body.addWidget(self.contents)
+        sheet.addLayout(body, 1)
+        self.column = QWidget()
+        column = QVBoxLayout(self.column)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.sheet, 1)
         self.related = QListWidget()
-        self.related.setMaximumHeight(100)
         self.related.itemActivated.connect(self.result_open)
-        page.addWidget(QLabel("Backlinks, broken links, attachments, related pages and mentions"))
-        page.addWidget(self.related)
+        self.linked = QWidget()  # Hidden when nothing links to or from the page.
+        linked = QVBoxLayout(self.linked)
+        linked.setContentsMargins(0, 0, 0, 0)
+        linked.addWidget(QLabel("Linked pages and files"))
+        linked.addWidget(self.related)
+        column.addWidget(self.linked)
+        centred = QHBoxLayout()
+        centred.addStretch(1)
+        centred.addWidget(self.column, 1000)  # Takes the width up to its limit; the rest is split evenly.
+        centred.addStretch(1)
+        page.addLayout(centred, 1)
         self.split.addWidget(self.panel)
         self.split.setSizes([285, 875])
+        self.split.setCollapsible(0, False)  # The button hides it, so it cannot be dragged out of sight.
         self.split.setCollapsible(1, False)
+        self.show_side(appearance.preferences().value("sidebar", True, type=bool))
+        self.actions_by_name["Reopen last wiki"].setChecked(True)
+        available = find_spec("spellchecker") is not None
+        checking = available and spelling.preferences().value("enabled", True, type=bool)
+        spell_action = self.actions_by_name["Spell check"]
+        spell_action.setChecked(checking)
+        if not available:
+            spell_action.setText("Spell check (install pyspellchecker)")
+        self.editor.set_spelling(checking)
         self.stack = QWidget()
         layout = QVBoxLayout(self.stack)
         layout.addWidget(self.welcome)
@@ -409,6 +597,8 @@ class Wiki(QMainWindow):
                 ("Encryption", self.encryption, ""),
                 ("History limit", self.retention, ""),
                 ("Autosave", self.toggle_autosave, ""),
+                ("Reopen last wiki", self.toggle_reopen, ""),
+                ("Export as Markdown", self.export_markdown, ""),
             ],
             "&Page": [
                 ("New page", self.add, "Ctrl+N"),
@@ -424,8 +614,11 @@ class Wiki(QMainWindow):
                 ("Delete subtree", self.delete, ""),
                 ("Recycle bin", self.recycle_bin, ""),
                 ("Export page as PDF", self.export_pdf, ""),
-                ("Find", lambda: self.query.setFocus(), "Ctrl+F"),
-                ("Focus tree", lambda: self.tree.setFocus(), "Ctrl+L"),
+                ("Find", self.find, "Ctrl+F"),
+                ("Quick open", self.quick_open, "Ctrl+P"),
+                ("Back", partial(self.go, -1), "Alt+Left"),
+                ("Forward", partial(self.go, 1), "Alt+Right"),
+                ("Focus tree", self.focus_tree, "Ctrl+L"),
             ],
             "&Library": [
                 ("Attach files", self.upload, "Ctrl+Shift+A"),
@@ -436,7 +629,10 @@ class Wiki(QMainWindow):
                 ("Text indexing", self.indexing, ""),
                 ("Rebuild search", self.rebuild, ""),
                 ("Research", self.research, ""),
+                ("Insert citation", self.insert_citation, ""),
+                ("Ask your wiki", self.ask_wiki, ""),
                 ("AI chat", self.ai, "Ctrl+Shift+J"),
+                ("Suggest edits", self.suggest_edits, "Ctrl+Shift+E"),
             ],
             "&Sync": [
                 ("Sync / retry", self.sync, ""),
@@ -444,6 +640,8 @@ class Wiki(QMainWindow):
             ],
             "&View": [
                 ("Graph view", self.graph_view, "Ctrl+G"),
+                ("Side bar", self.toggle_side, "Ctrl+\\"),
+                ("Spell check", self.toggle_spelling, ""),
                 ("Appearance", lambda: appearance.Appearance(self).exec(), ""),
                 ("Zoom in", partial(self.zoom, 1), "Ctrl++"),
                 ("Zoom out", partial(self.zoom, -1), "Ctrl+-"),
@@ -455,7 +653,8 @@ class Wiki(QMainWindow):
             menu = self.menuBar().addMenu(title)
             for name, callback, shortcut in items:
                 action = QAction(name, self)
-                if name in ("Autosave", "Text indexing", "Encryption"):
+                if name in ("Autosave", "Text indexing", "Encryption", "Side bar", "Reopen last wiki",
+                            "Spell check"):
                     action.setCheckable(True)
                 if shortcut:
                     action.setShortcut(shortcut)
@@ -468,9 +667,195 @@ class Wiki(QMainWindow):
                 menu.addAction(action)
         toolbar = self.addToolBar("Wiki")
         toolbar.setMovable(False)
-        for key in ("Open wiki", "New page", "New child", "Save", "Revisions",
-                    "Attach files", "Browse files", "Graph view", "Research", "AI chat", "Sync / retry", "User guide"):
+        # Only the everyday tools; every command is also in the menus.
+        for key in ("New page", "Save", "Attach files", "Graph view", "AI chat"):
             toolbar.addAction(self.actions_by_name[key])
+
+    def show_side(self, visible=True):
+        """Show or hide the side bar with search, the page tree and tags."""
+        self.side.setVisible(visible)
+        self.side_button.setText("«" if visible else "»")
+        self.side_button.setToolTip(f"{'Hide' if visible else 'Show'} side bar (Ctrl+\\)")
+        self.side_button.setAccessibleName(self.side_button.toolTip())
+        self.actions_by_name["Side bar"].setChecked(visible)
+
+    def toggle_side(self):
+        visible = self.side.isHidden()
+        self.show_side(visible)
+        appearance.preferences().setValue("sidebar", visible)
+
+    def find(self):
+        self.show_side()  # For this search only; the remembered choice stays.
+        self.query.setFocus()
+
+    def focus_tree(self):
+        self.show_side()
+        self.tree.setFocus()
+
+    def count_filters(self):
+        count = len(self.filters.selectedItems()) + bool(self.scope.currentData())
+        self.filters_button.setText(f"Filters ({count})" if count else "Filters")
+
+    def toggle_spelling(self):
+        enabled = self.actions_by_name["Spell check"].isChecked()
+        spelling.preferences().setValue("enabled", enabled)
+        self.editor.set_spelling(enabled)
+
+    def toggle_reopen(self):
+        if self.session:
+            self.session.setValue("reopen", self.actions_by_name["Reopen last wiki"].isChecked())
+
+    def reopen_last(self, session):
+        """At startup, open the wiki used last time unless that was turned off."""
+        self.session = session
+        enabled = session.value("reopen", True, type=bool)
+        self.actions_by_name["Reopen last wiki"].setChecked(enabled)
+        path = session.value("last", "", type=str)
+        if enabled and path and Path(path).is_file():
+            self.open_path(Path(path))
+
+    def go(self, step):
+        """Back (-1) or forward (1) through the pages visited."""
+        source, other = ((self.back_pages, self.ahead_pages) if step < 0
+                         else (self.ahead_pages, self.back_pages))
+        while source and (source[-1] not in self.data["pages"] or source[-1] == self.current):
+            source.pop()  # Deleted since it was visited.
+        if source and self.leave():
+            key, previous = source.pop(), self.current
+            if previous:
+                other.append(previous)
+            self.show_page(key, remember=False)
+        self.update_nav()
+
+    def update_nav(self):
+        for name, pages in (("Back", self.back_pages), ("Forward", self.ahead_pages)):
+            enabled = any(key in self.data["pages"] and key != self.current for key in pages)
+            self.actions_by_name[name].setEnabled(enabled)
+            self.nav_buttons[name].setEnabled(enabled)
+
+    def quick_open(self):
+        if not self.path:
+            return
+        pages = self.data["pages"]
+
+        def above(key):
+            titles, parent = [], pages[key]["parent"]
+            while parent:
+                titles.append(pages[parent]["title"])
+                parent = pages[parent]["parent"]
+            return " / ".join(reversed(titles))
+
+        dialog = QuickOpen(self, {key: (page["title"], above(key)) for key, page in pages.items()})
+        if dialog.exec() and dialog.chosen():
+            self.navigate(dialog.chosen())
+        dialog.deleteLater()
+
+    def move_page(self, key, parent):
+        """Move a page dragged in the page list beneath a new parent."""
+        pages = self.data["pages"]
+        if key not in pages or (parent and parent not in pages) or pages[key]["parent"] == parent:
+            return
+        moving = vault.subtree(pages, key)
+        if parent in moving:
+            message(self, "A page cannot be moved inside itself.")
+            return
+        destination = pages[parent]["title"] if parent else "the top level"
+        below = f" and its {len(moving) - 1} subpage(s)" if len(moving) > 1 else ""
+        confirmed = message(self, f"Move “{pages[key]['title']}”{below} to {destination}?", B.Yes | B.Cancel)
+        if confirmed != B.Yes or not self.leave():
+            if self.current:
+                self.tree.setCurrentItem(self.nodes[self.current])  # Dragging had highlighted the other page.
+            return
+        data = deepcopy(self.data)
+        page = data["pages"][key]
+        vault.update(data, key, vault.revision(page["title"], page["body"], parent, page["tags"]))
+        if self.commit(data):
+            self.show_page(self.current)
+
+    def canvas_png(self, block):
+        try:
+            records = canvas.load(block)
+        except ValueError:
+            return None
+        if records is None:
+            return None
+        paper = QPalette()
+        for role, color in ((QPalette.ColorRole.Base, "white"), (QPalette.ColorRole.Text, "black"),
+                            (QPalette.ColorRole.Highlight, "#235fc0")):
+            paper.setColor(role, QColor(color))
+        image = board.render(records, paper)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        return bytes(buffer.data())
+
+    def export_markdown(self):
+        if not self.path or not self.leave():
+            return
+        if self.password and message(self, "The exported files will not be encrypted. Continue?",
+                                     B.Yes | B.Cancel) != B.Yes:
+            return
+        parent = QFileDialog.getExistingDirectory(self, "Choose a folder to export into")
+        if not parent:
+            return
+        files = exporter.build(self.data, self.canvas_png)
+        folder = run(self, "Exporting", lambda: exporter.write(Path(parent), self.data["name"], files))
+        if folder:
+            pages = len(self.data["pages"])
+            message(self, f"Exported {pages} page(s) and {len(self.data['files'])} file(s) to:\n{folder}\n\n"
+                          "Revisions and the recycle bin are not included.")
+
+    def insert_citation(self):
+        if not self.current:
+            return
+        records = self.data["records"]
+        if not records:
+            message(self, "Your library is empty. Add references in Library > Research, or import BibTeX there.")
+            return
+        dialog = _CitationDialog(self, records)
+        chosen = dialog.chosen() if dialog.exec() else []
+        dialog.deleteLater()
+        if not chosen:
+            return
+        if self.view_button.isChecked():
+            self.first_edit = False
+            self.set_editing(True)
+            self.editor.tabs.setCurrentIndex(Editor.MARKDOWN)
+            self.editor.raw.moveCursor(QTextCursor.MoveOperation.End)
+        self.editor.insert_marker("".join(f"{{{{cite:{citations.cite_key(rid, records[rid])}}}}}"
+                                          for rid in chosen))
+
+    def documents_to_ask(self):
+        pages = [dict(id=key, title=page["title"], tags=page["tags"], text=canvas.searchable(page["body"]),
+                      page=True) for key, page in self.data["pages"].items() if page["body"].strip()]
+        files = [dict(id=key, title=self.data["files"][key]["name"], tags=[], text=text, page=False)
+                 for key, text in self.texts.items() if text.strip() and key in self.data["files"]]
+        return pages + files
+
+    def ask_wiki(self):
+        if not self.path:
+            return
+        if self.ask_dialog is None:
+            self.ask_dialog = askwiki.AskWiki(self, self.documents_to_ask())
+            self.ask_dialog.follow.connect(self.navigate)
+            self.ask_dialog.keep.connect(self.keep_answer)
+        else:
+            self.ask_dialog.set_documents(self.documents_to_ask())
+        self.ask_dialog.show()
+        self.ask_dialog.raise_()
+        self.ask_dialog.activateWindow()
+
+    def close_ask(self):
+        if self.ask_dialog is not None:
+            self.ask_dialog.reject()
+            self.ask_dialog.deleteLater()
+            self.ask_dialog = None
+
+    def keep_answer(self, question, answer):
+        if self.leave():
+            title = " ".join(question.split())[:80] or "Answer"
+            note = "**AI answer — claims unverified.**"
+            self.add_page(title, f"{note}\n\n{answer}", "")
 
     def guide(self):
         if self.user_guide is None:
@@ -600,6 +985,7 @@ class Wiki(QMainWindow):
         return True
 
     def activate(self, path, data, password, token):
+        self.close_ask()
         self.actions_by_name["Autosave"].setChecked(False)
         self.path, self.data = path, data
         self.password, self.previous = password, token
@@ -609,6 +995,10 @@ class Wiki(QMainWindow):
         self.clear_search()
         self.refresh()
         self.show_page(next(iter(data["pages"]), ""))
+        self.back_pages, self.ahead_pages = [], []
+        self.update_nav()
+        if self.session:
+            self.session.setValue("last", str(path.resolve()))
         self.rebuild()
         self.offer_draft()
         try:
@@ -644,9 +1034,10 @@ class Wiki(QMainWindow):
         if not self.leave():
             return
         name = QFileDialog.getOpenFileName(self, "Open", "", BACKUP if importing else WIKI)[0]
-        if not name:
-            return
-        path = Path(name)
+        if name:
+            self.open_path(Path(name), importing)
+
+    def open_path(self, path, importing=False):
         raw = run(self, "Reading wiki", lambda: vault.read(path))
         if raw is None:
             return
@@ -820,6 +1211,15 @@ class Wiki(QMainWindow):
         self.zoom_percent.setText(f"{self.viewer.page_scale:.0%}")
         self.zoom_out.setEnabled(self.zoom_steps > -3)
         self.zoom_in.setEnabled(self.zoom_steps < 20)
+        self.fit_column()
+
+    def fit_column(self):
+        """Keep lines a comfortable length; canvas drawings and the contents need more room."""
+        width = CANVAS_WIDTH if canvas.BLOCK.search(self.editor.source()) else PAGE_WIDTH
+        width = round(width * self.viewer.page_scale) + 48  # The sheet's side padding.
+        if not self.toc.isHidden():
+            width += CONTENTS_WIDTH + 16
+        self.column.setMaximumWidth(width)
 
     def set_editing(self, editing, checked=False):
         self.edit_button.setChecked(editing)
@@ -827,7 +1227,16 @@ class Wiki(QMainWindow):
         for field in (self.title, self.tags):
             field.setReadOnly(not editing)
             field.setFrame(editing)
-        self.tags.setVisible(editing or bool(self.tags.text()))
+        # Reading shows a plain page with a heading; editing shows boxed fields.
+        self.sheet.setStyleSheet("" if editing else "#sheet { background: palette(base); border-radius: 12px; }"
+                                 "#sheet QTextEdit, #sheet QTreeWidget { border: none; padding: 0; }")
+        self.sheet.layout().setContentsMargins(*((0, 0, 0, 0) if editing else (24, 18, 24, 12)))
+        self.title.setCursorPosition(0)
+        self.title.setVisible(editing)
+        self.heading.setText(self.title.text())
+        self.heading.setVisible(not editing)
+        self.tags.setVisible(editing)
+        self.chips.set_tags([] if editing else [tag.strip() for tag in self.tags.text().split(",") if tag.strip()])
         self.editor.setVisible(editing)
         self.viewer.setVisible(not editing)
         if editing:
@@ -836,15 +1245,18 @@ class Wiki(QMainWindow):
                 self.editor.tabs.setCurrentIndex(Editor.VISUAL)
             self.editor.stack.currentWidget().setFocus()
         else:
+            self.viewer.records = self.data["records"]
             self.viewer.render(self.editor.source(), self.editor.images)
             self.viewer.setFocus()
         self.refresh_toc(editing)
         self.canvas_button.setVisible(bool(canvas.BLOCK.search(self.editor.source())))
+        self.fit_column()
 
     def refresh_toc(self, editing):
         self.toc.clear()
         if editing:
             self.toc.hide()
+            self.contents.hide()
             return
         stack, count = {}, 0
         block = self.viewer.document().begin()
@@ -854,6 +1266,7 @@ class Wiki(QMainWindow):
                 count += 1
                 item = QTreeWidgetItem([block.text() or "(untitled heading)"])
                 item.setData(0, ROLE, block.position())
+                item.setToolTip(0, item.text(0))
                 stack.get(level - 1, self.toc.invisibleRootItem()).addChild(item)
                 stack[level] = item
                 for deeper in [l for l in stack if l > level]:
@@ -861,6 +1274,16 @@ class Wiki(QMainWindow):
             block = block.next()
         self.toc.expandAll()
         self.toc.setVisible(count > 1)
+        self.show_contents()
+
+    def show_contents(self):
+        """The contents give way to the text when the page is too narrow for both."""
+        self.contents.setVisible(not self.toc.isHidden() and self.sheet.width() >= 640)
+
+    def eventFilter(self, source, event):
+        if event.type() == QEvent.Type.Resize and source is self.sheet:
+            self.show_contents()
+        return super().eventFilter(source, event)
 
     def toc_jump(self, item, column=0):
         position = item.data(0, ROLE)
@@ -870,20 +1293,25 @@ class Wiki(QMainWindow):
         self.viewer.setTextCursor(cursor)
         self.viewer.ensureCursorVisible()
 
-    def show_page(self, key):
+    def show_page(self, key, remember=True):
         self.autosave_timer.stop()
         if self.dirty:
             self.drop_draft()  # The edits are being saved or discarded.
         self.first_edit = True
         pages = self.data["pages"]
+        if remember and self.current and key and key != self.current:
+            self.back_pages = [*self.back_pages, self.current][-50:]
+            self.ahead_pages = []
         self.current = key
         self.panel.setEnabled(bool(key))
         for name, action in self.actions_by_name.items():
             if name in ("Save", "New child", "New child canvas", "Canvas", "Move", "Delete subtree", "Revisions",
-                        "Attach files", "AI chat", "Export page as PDF"):
+                        "Attach files", "AI chat", "Suggest edits", "Export page as PDF", "Insert citation"):
                 action.setEnabled(bool(key))
-            elif name not in ("Create wiki", "Open wiki", "Import backup", "Appearance", "User guide"):
+            elif name not in ("Create wiki", "Open wiki", "Import backup", "Appearance", "User guide",
+                              "Reopen last wiki", "Spell check"):
                 action.setEnabled(bool(self.path))
+        self.update_nav()
         page = pages.get(key, vault.revision(""))
         self.title.setText(page["title"])
         self.tags.setText(", ".join(page["tags"]))
@@ -896,7 +1324,8 @@ class Wiki(QMainWindow):
         if key:
             self.tree.setCurrentItem(self.nodes[key])
             for ref in set(LINK.findall(page["body"])) - pages.keys():
-                QListWidgetItem("Broken page link: " + ref, self.related)
+                label = re.search(rf"\[([^\[\]]+)\]\(wiki:{ref}\)", page["body"])
+                QListWidgetItem(f"Broken page link: {label[1] if label else ref[:6]}", self.related)
             for k, p in pages.items():
                 if key in LINK.findall(p["body"]):
                     self.result(self.related, "Page", k, p["title"])
@@ -917,6 +1346,7 @@ class Wiki(QMainWindow):
                     if (k != key and key not in LINK.findall(p["body"]) and mention.search(p["body"])
                             and mention.search(plain_text(p["body"]))):
                         self.result(self.related, "Mention", k, p["title"], "Names this page without linking it")
+        self.fit_related()
         self.dirty = False
         self.status()
 
@@ -926,6 +1356,11 @@ class Wiki(QMainWindow):
     def page_menu(self, menu):
         menu.addSeparator()
         menu.addAction(self.actions_by_name["AI chat"])
+        edits = menu.addMenu("AI edits")
+        for name, instruction in suggest.QUICK_EDITS.items():
+            edits.addAction(name).triggered.connect(lambda checked=False, text=instruction: self.suggest_edits(text))
+        edits.addSeparator()
+        edits.addAction(self.actions_by_name["Suggest edits"])
         menu.addAction(self.actions_by_name["Research"])
 
     def tree_menu(self, pos):
@@ -1174,8 +1609,21 @@ class Wiki(QMainWindow):
         self.tabs.setCurrentIndex(0)
 
     def result(self, widget, kind, key, title, snippet=""):
-        item = QListWidgetItem(f"{kind}: {title} [{key[:6]}]" + (f"\n{snippet}" if snippet else ""), widget)
+        code = "" if widget is self.related else f" [{key[:6]}]"
+        item = QListWidgetItem(f"{kind}: {title}{code}" + (f"\n{snippet}" if snippet else ""), widget)
         item.setData(ROLE, (kind, key))
+
+    def fit_related(self):
+        """Show the linked list only as tall as needed; a short code tells same-named entries apart."""
+        items = [self.related.item(i) for i in range(self.related.count())]
+        names = Counter(item.text().split("\n")[0] for item in items)
+        for item in items:
+            name, *rest = item.text().split("\n")
+            if names[name] > 1 and item.data(ROLE):
+                item.setText("\n".join([f"{name} [{item.data(ROLE)[1][:6]}]", *rest]))
+        self.linked.setVisible(bool(items))
+        rows = sum(self.related.sizeHintForRow(i) for i in range(len(items)))
+        self.related.setFixedHeight(min(110, rows + 16))
 
     def result_open(self, item):
         if item.data(ROLE):
@@ -1354,7 +1802,7 @@ class Wiki(QMainWindow):
         path = target(self, "Export page as PDF", PDF, suggested)
         if path:
             try:
-                export_pdf(path, title, self.editor.source(), self.editor.images.data)
+                export_pdf(path, title, self.editor.source(), self.editor.images.data, self.data["records"])
                 vault.require(path.stat().st_size > 0, "Nothing was written.")
             except (OSError, ValueError) as exc:
                 message(self, f"PDF export failed: {exc}")
@@ -1434,7 +1882,13 @@ class Wiki(QMainWindow):
             self.editor.raw.moveCursor(QTextCursor.MoveOperation.End)
             if self.editor.source():
                 text = "\n\n" + text
-        self.editor.insert(text)
+        if not self.editor.insert(text):
+            # The conversion was declined. The reply must not be lost: add it unconverted instead.
+            self.editor.tabs.setCurrentIndex(Editor.MARKDOWN)
+            self.editor.raw.moveCursor(QTextCursor.MoveOperation.End)
+            self.editor.raw.insertPlainText(("\n\n" if self.editor.source() else "") + text.lstrip("\n"))
+            message(self, "Nothing was converted. The text was added at the end of the page in Markdown; "
+                          "Ctrl+Z removes it.")
 
     def research(self):
         files = {k: {"name": f["name"], "text": self.texts.get(k, "")}
@@ -1449,6 +1903,29 @@ class Wiki(QMainWindow):
                     self.insert_assistance(citation)
                 else:
                     message(self, "Create a page before inserting research notes or citations.")
+
+    def suggest_edits(self, instruction=""):
+        if not self.current:
+            return
+        article = self.editor.source()
+        if not article.strip():
+            message(self, "Write something on this page first. To draft from nothing, use AI chat.")
+            return
+        sources = {f"Page: {p['title']} [{k[:6]}]": p["body"]
+                   for k, p in self.data["pages"].items() if k != self.current}
+        sources.update({f"File: {self.data['files'][k]['name']} [{k[:6]}]": text for k, text in self.texts.items()})
+        selection = (self.viewer.textCursor().selectedText().replace("\u2029", "\n")
+                     if self.view_button.isChecked() else self.editor.selected())
+        revised = suggest.edit(self, article, selection, sources, instruction)
+        if revised is None or revised == article:
+            return
+        if self.view_button.isChecked():
+            self.first_edit = False
+            self.set_editing(True)
+        # In Markdown the changes are one undo step and nothing else gets converted.
+        self.editor.tabs.setCurrentIndex(Editor.MARKDOWN)
+        self.editor.replace_source(revised)
+        self.statusBar().showMessage("Changes applied. Ctrl+Z undoes them; Ctrl+S saves.")
 
     def ai(self):
         sources = {f"Page: {p['title']} [{k}]": p["body"] for k, p in self.data["pages"].items()}
@@ -1494,4 +1971,5 @@ if __name__ == "__main__":
     app.setApplicationName("Personal wiki")
     window = Wiki()
     window.show()
+    window.reopen_last(QSettings("PersonalWiki", "App"))
     sys.exit(app.exec())

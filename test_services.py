@@ -14,6 +14,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 import services as s
+import suggest
 
 
 class ServicesTest(unittest.TestCase):
@@ -43,6 +44,76 @@ class ServicesTest(unittest.TestCase):
                 return
             QTest.qWait(20)
         self.fail("Job did not finish")
+
+    def test_suggested_edits_are_placed_safely_or_skipped(self):
+        article = ("Paris has two million people.\n\nSee ![map](asset:1) and [Louvre](wiki:2).\n\n"
+                   "Old line.\nOld line.\n\n```wiki-canvas\n{\"secret\": 1}\n```\n")
+        edit = lambda old, new: {"old": old, "new": new, "reason": "", "evidence": ""}
+        prepared = suggest.prepare(article, [
+            edit("two  million", "2.1 million"),  # Spacing may differ.
+            edit("See ![map](asset:1) and [Louvre](wiki:2).", "See the [Louvre](wiki:2)."),
+            edit("Old line.", "New line."),
+            edit("secret", "gone"),
+            edit("million people", "million residents"),
+            edit("not there", "x"),
+        ], (0, len(article)))
+        self.assertEqual([item["problem"] for item in prepared], [
+            "", "", "the text appears more than once", "it would change a canvas drawing",
+            "it overlaps another change", "the text doesn't match yours"])
+        self.assertEqual(prepared[0]["warnings"], [])
+        self.assertEqual(prepared[1]["warnings"], ["Removes a picture"])
+        self.assertEqual(suggest.apply_edits(article, prepared[:1]), article.replace("two million", "2.1 million"))
+        for reply in ("Here you go!", '{"edits": "no"}', '{"note": "x"}', '{"edits": [1]}'):
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                suggest.parse_edits(reply)
+        edits, note = suggest.parse_edits('```json\n{"edits": [{"old": "a\nb", "new": "c"}, {"old": "", "new": "d"}],'
+                                          ' "note": "n"}\n```')
+        self.assertEqual(([item["old"] for item in edits], note), (["a\nb"], "n"))
+
+    def test_only_the_selected_paragraph_is_edited(self):
+        article = "First **bold** words here.\n\nSecond paragraph.\n\n| A |\n| --- |\n| cell |"
+        self.assertEqual(suggest.passage(article, ""), (0, len(article)))
+        for selection, expected in (("Second", "Second"), ("bold words", "First **bold** words here."),
+                                    ("cell", "cell")):
+            start, end = suggest.passage(article, selection)
+            self.assertEqual(article[start:end], expected)
+        start, end = suggest.passage(article, "words here.\nSecond")
+        self.assertEqual(article[start:end], article[:article.index("\n\n|")])
+
+    def test_suggested_edits_apply_only_what_is_ticked(self):
+        article = "Teh cat.\n\nA dog barkd."
+        dialog = suggest._Suggest(None, article, "", {"Paper": "Dogs bark.", "Other": "private"}, "Fix spelling")
+        dialog.provider.setCurrentText("OpenAI")
+        dialog.model.setText("model")
+        dialog.listing.item(0).setCheckState(Qt.CheckState.Checked)
+        self.review.return_value = False
+        dialog.send()
+        self.request.assert_not_called()
+        self.review.return_value = True
+        self.respond({"choices": [{"message": {"content": "I fixed it!"}}]})
+        dialog.send()
+        self.wait(dialog)
+        self.assertIn("did not reply with a list", dialog.status.text())
+        self.assertEqual(dialog.reply.toPlainText(), "I fixed it!")
+        self.respond({"choices": [{"message": {"content": json.dumps({"edits": [
+            {"old": "Teh cat.", "new": "The cat.", "reason": "Spelling"},
+            {"old": "A dog barkd.", "new": "A dog barked.", "evidence": "Dogs bark."}]})}}]})
+        shown = []
+
+        def untick_first(changes):
+            shown.append(len(changes.boxes))
+            changes.boxes[0].setChecked(False)
+            self.assertEqual(changes.apply.text(), "Apply 1 change")
+            return changes.DialogCode.Accepted
+
+        with patch.object(suggest._Changes, "exec", untick_first):
+            dialog.send()
+            self.wait(dialog)
+        prompt = self.request.call_args.kwargs["json"]["messages"][1]["content"]
+        self.assertIn(prompt, self.review.call_args.args[3])
+        self.assertNotIn("private", prompt)
+        self.assertEqual(shown, [2])
+        self.assertEqual(dialog.value, "Teh cat.\n\nA dog barked.")
 
     def test_search_partial_failure_and_default_privacy(self):
         dialog = s._Research(None, {}, {})

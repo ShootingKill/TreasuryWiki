@@ -1,10 +1,10 @@
-from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
 guides = [(name, ".") for name in ("README.rst", "editor.rst", "services.rst", "drive.rst")]
 a = Analysis(
     ["documents.py", "wiki.py"],
-    datas=guides + copy_metadata("keyring"),
-    hiddenimports=["keyring.backends.Windows"],
+    datas=guides + copy_metadata("keyring") + collect_data_files("spellchecker"),
+    hiddenimports=["keyring.backends.Windows", "spellchecker"],
 )
 pyz = PYZ(a.pure)
 # The extraction process needs binary stdin/stdout even though the GUI is windowed.
