@@ -20,11 +20,18 @@ Use Ctrl+N for a top-level page or Ctrl+Alt+N for a child of the current page. E
 
 Selected rows in Pages, Matches and other lists stay highlighted when you move focus elsewhere. The highlight follows the theme accent and the text keeps the theme's text colour.
 
-To rename a page, choose Edit, change the title and save. In the next field, separate tags with commas. For example, "science, exam" adds two tags. Capitalization does not create a new tag.
+To rename a page, choose Edit, change the title and save. In the next field, separate tags with commas. For example, "science, exam" adds two tags. Capitalization does not create a new tag. Tags also drive the Related entries below a page: any other page sharing at least one tag is listed there, similar to a Wikipedia category list.
 
 Right-click a page and choose Move. Select a new parent or Root. Its children move with it. Links still work after a move or rename, but their displayed labels do not change automatically.
 
 Before using Delete subtree, make a backup. Confirming removes that page, all its descendants and their revisions. Files stay in the library. There is no page recycle bin.
+
+Browse tags and the graph
+-------------------------
+
+The Tags tab beside Pages lists every tag with its number of pages. Expand a tag and click a page to open it. A slash nests tags: "science/physics" appears under "science".
+
+View > Graph view (Ctrl+G) draws every saved page. Solid lines are page links, dashed lines join parents and children, and Tags adds dotted lines to tag nodes. Drag to pan, scroll to zoom and click a page to open it. Clicking a tag shows it in the Tags tab. Wikis with more than 1,500 nodes are placed in a simple spiral instead of being arranged by their connections.
 
 Save and use autosave
 ---------------------

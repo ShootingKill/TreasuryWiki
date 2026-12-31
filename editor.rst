@@ -31,7 +31,7 @@ For an ordinary paragraph, use Indent (Ctrl+]) or Outdent (Ctrl+[) in Visual. Th
 Insert links and images
 -----------------------
 
-For a page link, select the words to display, press Ctrl+K and choose an existing page. Without a selection, the page title becomes the label. Follow the link in View or Visual. The list below a page shows backlinks and broken links.
+For a page link, select the words to display, press Ctrl+K and choose an existing page. Without a selection, the page title becomes the label. Follow the link in View or Visual. The list below a page shows backlinks, broken links, attachments and related pages (other pages that share at least one tag with the current page).
 
 For a website, select a phrase in one paragraph. Choose Web link (Ctrl+Shift+K) or right-click > Insert > Web link. Enter a full HTTPS or HTTP address. Click the linked words in View or Visual, check the destination and choose Open to launch your browser. Pasting an address alone leaves it as text.
 
@@ -51,6 +51,50 @@ Insert, resize or delete a table
 
 If the menu is missing, switch from View or Markdown to Visual and click inside a cell. Keep each cell to one paragraph.
 
+Insert an infobox
+------------------
+
+1. In Visual, choose Infobox (Ctrl+Shift+B) or right-click > Insert > Infobox.
+2. Choose Left or Right so the box floats beside the body text, which flows around it.
+3. Optionally choose an already-uploaded image, then enter facts as "Key: Value" lines, one per line, such as "Capital: Paris".
+4. Choose OK. The box, with its image and facts, is inserted at the cursor as a bordered table-like box.
+
+An infobox needs at least an image or one fact; an empty one is not inserted. Facts accept Markdown such as bold or links; edit them like any table cell in Visual. Images shrink to fit the box. An infobox always has two columns. Deleting the whole box works like deleting a table: click inside it and use Edit table > Delete table.
+
+Add references
+--------------
+
+In Edit, place the cursor after a statement and choose Reference (Ctrl+Shift+R) or right-click > Insert > Reference. Enter the source or note. It appears as {{ref: your text}}, which you can edit like ordinary text. Markdown links such as [Title](https://example.org) work inside it.
+
+In View, references become numbered markers and a References section is added at the end of the page. Numbers follow their order on the page. Click a marker to jump to its entry and click the arrow beside the entry to return. A reference must stay within one paragraph; text inside code is left unchanged.
+
+Browse the table of contents
+-----------------------------
+
+In View, a page with two or more headings shows an expandable table of contents above the page text. Expand or collapse branches with the arrows, and click a heading to jump straight to it. The list hides automatically while editing or when a page has zero or one headings.
+
+Fold sections while reading
+----------------------------
+
+In View, every heading shows a small triangle (▾ open, ▸ folded) to its left. Click anywhere on a heading line to fold or unfold everything beneath it, down to the next heading at the same or a higher level, Wikipedia-style. Folding a top-level heading folds its subsections with it; folding a subsection on its own leaves the rest of the page visible.
+
+Jumping from the table of contents or a reference marker unfolds any folded section above the destination, without disturbing other folds. Folding is a reading convenience only: it is not saved, and reopening or editing a page always starts fully unfolded.
+
+Draw on a canvas
+----------------
+
+Choose Page > New canvas for a new drawing page, or Page > Canvas (Ctrl+Shift+D) to add a drawing to the current page. A page holds one canvas. View shows it as a picture with an Edit canvas button above it; click the picture to zoom in.
+
+1. Choose Pen, Arrow, Rectangle or Ellipse and drag on the board. Choose Card and click to place a text note.
+2. Choose Select / move to drag items or select several by dragging around them. Double-click a card to change its text.
+3. Colour changes the selected items and new ones. Delete removes the selection. Ctrl+Z and Ctrl+Y undo and redo.
+4. Drag with Pan to move around. Hold Ctrl and scroll to zoom, or choose Fit.
+5. Choose Apply to page, then press Ctrl+S. Cancel asks before discarding changes.
+
+The drawing is part of the page, so revisions, backups and Drive sync include it, and search finds card text. Each saved revision keeps a full copy. Arrows do not stay attached to cards when you move them.
+
+In Visual the canvas is a picture; deleting it deletes the drawing (Ctrl+Z restores it). Keep it in its own paragraph, outside lists and tables. In Markdown it is a wiki-canvas code block; leave that block unchanged.
+
 Find and replace on one page
 ----------------------------
 
@@ -68,6 +112,7 @@ Keyboard shortcuts
 * Ctrl+Shift+X: strikethrough. Ctrl+grave accent: code.
 * Ctrl+1, Ctrl+2, Ctrl+3: headings. Repeat to remove a heading.
 * Ctrl+Shift+8: bullets. Ctrl+Shift+7: numbering. Ctrl+Shift+Q: quote.
-* Ctrl+K: page link. Ctrl+Shift+I: image. Ctrl+Shift+T: table.
+* Ctrl+K: page link. Ctrl+Shift+I: image. Ctrl+Shift+T: table. Ctrl+Shift+B: infobox. Ctrl+Shift+R: reference.
+* Ctrl+Shift+D: canvas. Ctrl+G: graph view.
 * Ctrl+M: math, Greek, arrow and writing symbols.
 * Ctrl+F in the wiki: search saved pages. Ctrl+Shift+J: AI chat.

@@ -5,6 +5,7 @@ import sys
 from zipfile import ZipFile
 
 from vault import MB, DOCUMENTS, require, subtree
+import canvas
 
 
 def extract(ext, raw):
@@ -60,7 +61,7 @@ def search(data, texts, query, tags, root):
 
     for k, p in pages.items():
         if k in scope:
-            yield from match("Page", k, p["title"], p["body"])
+            yield from match("Page", k, p["title"], canvas.searchable(p["body"]))
     if needle:
         for k, file in data["files"].items():
             if not (tags or root) or scope.intersection(file["pages"]):

@@ -22,6 +22,7 @@ MAGIC = b"WIKI-AES1"
 ID = re.compile("[a-f0-9]{32}")
 IMAGES = {".png", ".jpg", ".jpeg"}
 DOCUMENTS = {".txt", ".md", ".pdf", ".docx"}
+LINK = re.compile(r"\(wiki:([0-9a-f]{32})\)")
 
 
 def uid():

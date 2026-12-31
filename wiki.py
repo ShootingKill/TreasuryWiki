@@ -16,9 +16,12 @@ from PyQt6.QtWidgets import (
 )
 
 import appearance
+import board
+import canvas
 import documents
 import drive
-from editor import Editor, Viewer
+from editor import Editor, Viewer, infobox_markdown
+import graph
 import services
 import vault
 
@@ -26,7 +29,33 @@ ROLE = Qt.ItemDataRole.UserRole
 B = QMessageBox.StandardButton
 WIKI = "Wiki (*.wiki)"
 BACKUP = "Portable backup (*.zip)"
-LINK = re.compile(r"\(wiki:([0-9a-f]{32})\)")
+LINK = vault.LINK
+
+
+class _InfoboxDialog(QDialog):
+    def __init__(self, parent, images):
+        super().__init__(parent)
+        self.setWindowTitle("Insert infobox")
+        self.resize(420, 360)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Float beside the body text:"))
+        self.side = QComboBox()
+        self.side.addItems(["Right", "Left"])
+        layout.addWidget(self.side)
+        layout.addWidget(QLabel("Image (optional):"))
+        self.image = QComboBox()
+        self.image.addItem("None", None)
+        for key, name in images.items():
+            self.image.addItem(name, key)
+        layout.addWidget(self.image)
+        layout.addWidget(QLabel("Facts, one \"Key: Value\" pair per line:"))
+        self.facts = QPlainTextEdit()
+        self.facts.setPlaceholderText("Capital: Paris\nPopulation: 2.1M")
+        layout.addWidget(self.facts)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
 
 def message(parent, text, buttons=B.Ok):
@@ -242,6 +271,13 @@ class Wiki(QMainWindow):
         self.results = QListWidget()
         self.results.itemActivated.connect(self.result_open)
         self.tabs.addTab(self.results, "Matches")
+        self.tag_tree = QTreeWidget()
+        self.tag_tree.setObjectName("tagTree")
+        self.tag_tree.setHeaderHidden(True)
+        self.tag_tree.itemClicked.connect(self.tree_tag_open)
+        self.tag_tree.itemActivated.connect(self.tree_tag_open)
+        self.tag_nodes = {}
+        self.tabs.addTab(self.tag_tree, "Tags")
         nav.addWidget(self.tabs)
         self.split.addWidget(side)
         self.panel = QWidget()
@@ -256,6 +292,9 @@ class Wiki(QMainWindow):
             button.setToolTip(f"{button.text()} ({shortcut})")
             button.clicked.connect(partial(self.set_editing, editing))
             modes.addWidget(button)
+        self.canvas_button = QPushButton("Edit canvas")
+        self.canvas_button.clicked.connect(lambda: self.edit_canvas())
+        modes.addWidget(self.canvas_button)
         modes.addStretch()
         self.zoom_out = QToolButton()
         self.zoom_percent = QToolButton()
@@ -284,16 +323,24 @@ class Wiki(QMainWindow):
             surface.extendMenu.connect(self.page_menu)
             surface.zoomRequested.connect(self.zoom)
         self.viewer.follow.connect(self.navigate)
+        self.toc = QTreeWidget()
+        self.toc.setObjectName("tableOfContents")
+        self.toc.setHeaderHidden(True)
+        self.toc.setMaximumHeight(130)
+        self.toc.itemClicked.connect(self.toc_jump)
+        self.toc.hide()
+        page.addWidget(self.toc)
         page.addWidget(self.viewer, 1)
         self.editor.changed.connect(self.modified)
         self.editor.follow.connect(self.navigate)
         self.editor.pickLink.connect(self.link)
         self.editor.pickImage.connect(self.image)
+        self.editor.pickInfobox.connect(self.infobox)
         page.addWidget(self.editor, 1)
         self.related = QListWidget()
         self.related.setMaximumHeight(100)
         self.related.itemActivated.connect(self.result_open)
-        page.addWidget(QLabel("Backlinks, broken links and attachments"))
+        page.addWidget(QLabel("Backlinks, broken links, attachments and related pages"))
         page.addWidget(self.related)
         self.split.addWidget(self.panel)
         self.split.setSizes([285, 875])
@@ -321,6 +368,8 @@ class Wiki(QMainWindow):
             "&Page": [
                 ("New page", self.add, "Ctrl+N"),
                 ("New child", partial(self.add, True), "Ctrl+Alt+N"),
+                ("New canvas", self.new_canvas, ""),
+                ("Canvas", self.edit_canvas, "Ctrl+Shift+D"),
                 ("Save", self.save, "Ctrl+S"),
                 ("Move", self.move, ""),
                 ("Revisions", self.history, "Ctrl+H"),
@@ -343,6 +392,7 @@ class Wiki(QMainWindow):
                 ("Disconnect Drive", self.disconnect, ""),
             ],
             "&View": [
+                ("Graph view", self.graph_view, "Ctrl+G"),
                 ("Appearance", lambda: appearance.Appearance(self).exec(), ""),
                 ("Zoom in", partial(self.zoom, 1), "Ctrl++"),
                 ("Zoom out", partial(self.zoom, -1), "Ctrl+-"),
@@ -368,7 +418,7 @@ class Wiki(QMainWindow):
         toolbar = self.addToolBar("Wiki")
         toolbar.setMovable(False)
         for key in ("Open wiki", "New page", "New child", "Save", "Revisions",
-                    "Attach files", "Browse files", "Research", "AI chat", "Sync / retry", "User guide"):
+                    "Attach files", "Browse files", "Graph view", "Research", "AI chat", "Sync / retry", "User guide"):
             toolbar.addAction(self.actions_by_name[key])
 
     def guide(self):
@@ -579,9 +629,82 @@ class Wiki(QMainWindow):
         self.filters.clear()
         for tag in sorted(tags):
             QListWidgetItem(tag, self.filters).setSelected(tag in selected)
+        self.refresh_tags(pages)
         self.results.clear()
         self.tabs.setCurrentIndex(0)
         self.status()
+
+    def refresh_tags(self, pages):
+        expanded = {path for path, node in self.tag_nodes.items() if node.isExpanded()}
+        self.tag_tree.clear()
+        self.tag_nodes = {}
+        under, direct = {}, {}
+        # A tag such as "science/physics" nests beneath "science".
+        for key, page in pages.items():
+            for tag in page["tags"]:
+                parts = [part.strip() for part in tag.split("/") if part.strip()]
+                for depth in range(1, len(parts) + 1):
+                    under.setdefault("/".join(parts[:depth]), set()).add(key)
+                if parts:
+                    direct.setdefault("/".join(parts), set()).add(key)
+        for path in sorted(under):
+            parent, _, name = path.rpartition("/")
+            node = QTreeWidgetItem([f"#{name} ({len(under[path])})"])
+            self.tag_nodes.get(parent, self.tag_tree.invisibleRootItem()).addChild(node)
+            self.tag_nodes[path] = node
+        for path, keys in direct.items():
+            for key in sorted(keys, key=lambda k: pages[k]["title"].casefold()):
+                child = QTreeWidgetItem(self.tag_nodes[path], [pages[key]["title"]])
+                child.setData(0, ROLE, key)
+        for path in expanded & self.tag_nodes.keys():
+            self.tag_nodes[path].setExpanded(True)
+
+    def tree_tag_open(self, item, column=0):
+        if item.data(0, ROLE):
+            self.navigate(item.data(0, ROLE))
+
+    def graph_view(self):
+        dialog = graph.GraphDialog(self, self.data["pages"], self.current)
+        chosen = dialog.chosen if dialog.exec() else None
+        dialog.deleteLater()
+        if not chosen:
+            return
+        kind, key = chosen
+        if kind == "page":
+            self.navigate(key)
+            return
+        node = self.tag_nodes.get("/".join(part.strip() for part in key.split("/") if part.strip()))
+        if node:
+            self.tabs.setCurrentWidget(self.tag_tree)
+            node.setExpanded(True)
+            self.tag_tree.setCurrentItem(node)
+
+    def new_canvas(self):
+        if self.leave():
+            title, ok = QInputDialog.getText(self, "New canvas", "Title")
+            if ok:
+                previous = self.current
+                self.add_page(title, canvas.dumps([]), "")
+                if self.current != previous:
+                    self.edit_canvas()
+
+    def edit_canvas(self):
+        if not self.current:
+            return
+        source = self.editor.source()
+        try:
+            records = canvas.load(source) or []
+        except ValueError:
+            message(self, "This page's canvas block is damaged. Fix it in Markdown or restore a revision.")
+            return
+        dialog = board.CanvasDialog(self, records)
+        if dialog.exec() and dialog.records() != dialog.original:
+            self.editor.replace_source(canvas.put(source, dialog.records()))
+            self.canvas_button.show()
+            if self.view_button.isChecked():
+                self.set_editing(False)
+            self.statusBar().showMessage("Drawing applied to the page. Press Ctrl+S to save it.")
+        dialog.deleteLater()
 
     def zoom(self, delta):
         self.zoom_steps = min(20, max(-3, self.zoom_steps + delta)) if delta else 0
@@ -608,6 +731,37 @@ class Wiki(QMainWindow):
         else:
             self.viewer.render(self.editor.source(), self.editor.images)
             self.viewer.setFocus()
+        self.refresh_toc(editing)
+        self.canvas_button.setVisible(bool(canvas.BLOCK.search(self.editor.source())))
+
+    def refresh_toc(self, editing):
+        self.toc.clear()
+        if editing:
+            self.toc.hide()
+            return
+        stack, count = {}, 0
+        block = self.viewer.document().begin()
+        while block.isValid():
+            level = block.blockFormat().headingLevel()
+            if level:
+                count += 1
+                item = QTreeWidgetItem([block.text() or "(untitled heading)"])
+                item.setData(0, ROLE, block.position())
+                stack.get(level - 1, self.toc.invisibleRootItem()).addChild(item)
+                stack[level] = item
+                for deeper in [l for l in stack if l > level]:
+                    del stack[deeper]
+            block = block.next()
+        self.toc.expandAll()
+        self.toc.setVisible(count > 1)
+
+    def toc_jump(self, item, column=0):
+        position = item.data(0, ROLE)
+        self.viewer.reveal(position)
+        cursor = QTextCursor(self.viewer.document())
+        cursor.setPosition(position)
+        self.viewer.setTextCursor(cursor)
+        self.viewer.ensureCursorVisible()
 
     def show_page(self, key):
         self.autosave_timer.stop()
@@ -616,7 +770,8 @@ class Wiki(QMainWindow):
         self.current = key
         self.panel.setEnabled(bool(key))
         for name, action in self.actions_by_name.items():
-            if name in ("Save", "New child", "Move", "Delete subtree", "Revisions", "Attach files", "AI chat"):
+            if name in ("Save", "New child", "Canvas", "Move", "Delete subtree", "Revisions", "Attach files",
+                        "AI chat"):
                 action.setEnabled(bool(key))
             elif name not in ("Create wiki", "Open wiki", "Import backup", "Appearance", "User guide"):
                 action.setEnabled(bool(self.path))
@@ -638,6 +793,12 @@ class Wiki(QMainWindow):
             for k, f in self.data["files"].items():
                 if key in f["pages"]:
                     self.result(self.related, "File", k, f["name"])
+            if page["tags"]:
+                shared = set(page["tags"])
+                for k, p in pages.items():
+                    if k != key and shared.intersection(p["tags"]):
+                        common = ", ".join(sorted(shared.intersection(p["tags"])))
+                        self.result(self.related, "Related", k, p["title"], f"Shares tag(s): {common}")
         self.dirty = False
         self.status()
 
@@ -793,6 +954,23 @@ class Wiki(QMainWindow):
         if key:
             self.editor.insert(f"![{escape_label(files[key]['name'])}](asset:{key})")
 
+    def infobox(self):
+        images = {k: f["name"] for k, f in self.data["files"].items()
+                  if Path(f["name"]).suffix.lower() in vault.IMAGES}
+        dialog = _InfoboxDialog(self, images)
+        if not dialog.exec():
+            dialog.deleteLater()
+            return
+        side, key = dialog.side.currentText(), dialog.image.currentData()
+        image = (images[key], key) if key else None
+        facts = [(key.strip(), value.strip()) for key, _, value in
+                 (line.partition(":") for line in dialog.facts.toPlainText().splitlines()) if key.strip()]
+        dialog.deleteLater()
+        if not image and not facts:
+            message(self, "Choose an image or enter at least one fact.")
+            return
+        self.editor.insert("\n\n" + infobox_markdown(side, image, facts) + "\n\n")
+
     def clear_search(self):
         self.scope.setCurrentIndex(0)
         self.query.clear()
@@ -807,7 +985,7 @@ class Wiki(QMainWindow):
     def result_open(self, item):
         if item.data(ROLE):
             kind, key = item.data(ROLE)
-            if kind == "Page":
+            if kind in ("Page", "Related"):
                 self.navigate(key)
             else:
                 self.library(key)

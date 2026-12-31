@@ -50,6 +50,157 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(w.results.count())
         self.assertFalse(w.data["pages"])
 
+    def test_related_panel_lists_pages_sharing_tags(self):
+        w = self.w
+        w.add_page("Astronomy", "", self.root)
+        sibling = w.current
+        w.edit_button.click()
+        w.tags.setText("science, stars")
+        w.modified()
+        self.assertTrue(w.save())
+        w.add_page("Chemistry", "", self.root)
+        w.edit_button.click()
+        w.tags.setText("science, lab")
+        w.modified()
+        self.assertTrue(w.save())
+        w.navigate(sibling)
+        related = [w.related.item(i) for i in range(w.related.count())]
+        hit = next(i for i in related if "Chemistry" in i.text())
+        self.assertIn("science", hit.text())
+        self.assertEqual(hit.data(wiki.ROLE)[0], "Related")
+        w.result_open(hit)
+        self.assertEqual(w.title.text(), "Chemistry")
+
+    def test_table_of_contents_jumps_to_heading_and_hides_when_sparse(self):
+        w = self.w
+        body = "# Overview\n\nIntro text.\n\n## Details\n\nMore text.\n\n## Notes\n\nFinal text."
+        w.add_page("Guide", body, self.root)
+        self.assertFalse(w.toc.isHidden())
+        self.assertEqual(w.toc.topLevelItemCount(), 1)
+        details = w.toc.topLevelItem(0).child(0)
+        self.assertEqual(details.text(0), "Details")
+        w.toc_jump(details)
+        self.assertEqual(w.viewer.textCursor().block().text(), "Details")
+        w.edit_button.click()
+        self.assertTrue(w.toc.isHidden())
+        w.view_button.click()
+        self.assertFalse(w.toc.isHidden())
+        w.add_page("Short", "# Only heading", self.root)
+        self.assertTrue(w.toc.isHidden())
+
+    def test_toc_jump_unfolds_a_collapsed_ancestor_section(self):
+        w = self.w
+        body = "# Overview\n\nIntro text.\n\n## Details\n\nMore text."
+        w.add_page("Guide", body, self.root)
+        overview = w.viewer.document().begin()
+        w.viewer._toggle_fold(overview)
+        details_block = w.viewer.document().findBlockByNumber(2)
+        self.assertFalse(details_block.isVisible())
+        details_item = w.toc.topLevelItem(0).child(0)
+        w.toc_jump(details_item)
+        self.assertTrue(details_block.isVisible())
+        self.assertEqual(w.viewer.textCursor().block().text(), "Details")
+
+    def test_infobox_dialog_inserts_floated_box(self):
+        w = self.w
+        from PyQt6.QtCore import QBuffer, QIODevice, Qt
+        from PyQt6.QtGui import QImage
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        image = QImage(4, 4, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.blue)
+        self.assertTrue(image.save(buf, "PNG"))
+        source = self.path.with_name("flag.png")
+        source.write_bytes(bytes(buf.data()))
+        w.navigate(self.root)
+        w.upload(True, [str(source)])
+        key = next(iter(w.data["files"]))
+
+        def fake_exec(dialog):
+            dialog.side.setCurrentText("Left")
+            dialog.image.setCurrentIndex(dialog.image.findData(key))
+            dialog.facts.setPlainText("Capital: Paris")
+            return 1
+
+        with patch.object(wiki._InfoboxDialog, "exec", fake_exec):
+            w.infobox()
+        source_md = w.editor.source()
+        self.assertIn("<!--wiki:infobox=Left-->", source_md)
+        self.assertIn(f"![flag.png](asset:{key})", source_md)
+        self.assertIn("Capital: Paris", source_md)
+        with patch.object(wiki._InfoboxDialog, "exec", return_value=0):
+            w.infobox()
+        self.assertEqual(w.editor.source(), source_md)
+
+    def test_canvas_drawing_is_applied_saved_and_searchable(self):
+        w = self.w
+
+        def draw(dialog):
+            dialog.add(dict(type="card", color="#000000", x=0, y=0, text="nebula"))
+            dialog.add(dict(type="rect", color="#000000", x=0, y=80, w=40, h=30))
+            dialog.scene.items()[0].setSelected(True)  # the newest item is on top
+            dialog.delete()
+            self.assertEqual(len(dialog.records()), 1)
+            dialog.undo()
+            self.assertEqual(len(dialog.records()), 2)
+            dialog.undo()
+            return 1
+
+        with patch.object(wiki.QInputDialog, "getText", return_value=("Board", True)), \
+                patch.object(wiki.board.CanvasDialog, "exec", draw):
+            w.new_canvas()
+        board_page = w.current
+        self.assertTrue(w.dirty)
+        self.assertFalse(w.canvas_button.isHidden())
+        self.assertTrue(w.save())
+        saved = vault.unpack(self.path.read_bytes())["pages"][board_page]["body"]
+        self.assertEqual([item["text"] for item in wiki.canvas.load(saved)], ["nebula"])
+        w.query.setText("nebula")
+        w.search()
+        self.assertEqual(w.results.count(), 1)
+        w.query.setText("color")
+        w.search()
+        self.assertEqual(w.results.count(), 0)
+
+    def test_canvas_cancel_asks_before_discarding(self):
+        dialog = wiki.board.CanvasDialog(self.w, [])
+        dialog.add(dict(type="arrow", color="#000000", points=[[0, 0], [50, 50]]))
+        buttons = wiki.QMessageBox.StandardButton
+        with patch.object(wiki.board.QMessageBox, "question", return_value=buttons.Cancel):
+            dialog.show()
+            dialog.reject()
+        self.assertTrue(dialog.isVisible())
+        with patch.object(wiki.board.QMessageBox, "question", return_value=buttons.Discard):
+            dialog.reject()
+        self.assertFalse(dialog.isVisible())
+
+    def test_tag_pane_nests_tags_and_graph_opens_pages(self):
+        w = self.w
+        w.add_page("Child", f"[Home](wiki:{self.root})", self.root)
+        child = w.current
+        w.edit_button.click()
+        w.tags.setText("science/physics, science")
+        w.modified()
+        self.assertTrue(w.save())
+        science = w.tag_nodes["science"]
+        self.assertEqual(science.text(0), "#science (1)")
+        self.assertIs(w.tag_nodes["science/physics"].parent(), science)
+        w.navigate(self.root)
+        w.tree_tag_open(w.tag_nodes["science/physics"].child(0))
+        self.assertEqual(w.current, child)
+        nodes, edges = wiki.graph.build(w.data["pages"], children=True, tags=True)
+        self.assertEqual(len(nodes), 4)
+        self.assertEqual(sorted(edges.values()), ["link", "tag", "tag"])  # a link replaces the hierarchy edge
+        w.navigate(self.root)
+
+        def pick(dialog):
+            dialog.choose(("page", child))
+            return 1
+
+        with patch.object(wiki.graph.GraphDialog, "exec", pick):
+            w.graph_view()
+        self.assertEqual(w.current, child)
+
     def test_view_preserves_unsaved_edits_and_selection_for_ai(self):
         w = self.w
         self.assertTrue(w.title.isReadOnly() and w.tags.isReadOnly() and w.viewer.isReadOnly())

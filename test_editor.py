@@ -7,11 +7,12 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QBuffer, QIODevice, QMimeData, QPoint, Qt, QTimer
-from PyQt6.QtGui import QColor, QImage, QTextCharFormat
+from PyQt6.QtGui import QColor, QImage, QTextCharFormat, QTextCursor, QTextFrameFormat
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
 
-from editor import Editor, Viewer
+from editor import Editor, Viewer, _markdown, _parse, infobox_markdown
+import canvas
 
 
 ID = "0123456789abcdef" * 2
@@ -249,6 +250,79 @@ class EditorTests(unittest.TestCase):
             editor._table("Delete column")
         self.assertEqual((table.rows(), table.columns()), (2, 2))
 
+    def test_infobox_floats_and_survives_markdown(self):
+        original = ("Intro.\n\n" + infobox_markdown("Right", ("Flag", ID), [("Capital", "Paris")])
+                    + "\n\nOutro.")
+        self.dialog.return_value = QMessageBox.StandardButton.Ok
+        self.w.load(original, {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        cursor = self.w.visual.document().find("Capital")
+        table = cursor.currentTable()
+        self.assertEqual(table.format().position(), QTextFrameFormat.Position.FloatRight)
+        self.assertEqual(table.cellAt(0, 0).columnSpan(), 2)
+        self.assertEqual(table.cellAt(1, 1).firstCursorPosition().block().text(), "Paris")
+        serialized = _markdown(self.w.visual.document())
+        self.assertIn("<!--wiki:infobox=Right-->", serialized)
+        self.assertIn(f"![Flag](asset:{ID})", serialized)
+        self.assertIn("Capital: Paris", serialized)
+        # A second parse/serialize cycle is stable (no drifting blank lines, as with plain tables).
+        reparsed = _markdown(_parse(serialized))
+        self.assertEqual(reparsed.strip(), serialized.strip())
+
+    def test_infobox_without_image_or_facts_is_dropped(self):
+        original = "Intro.\n\n" + infobox_markdown("Left", None, []) + "\n\nOutro."
+        result = _markdown(_parse(original))
+        self.assertNotIn("infobox", result)
+        self.assertIn("Intro.", result)
+        self.assertIn("Outro.", result)
+
+    def test_infobox_text_and_image_labels_survive_repeated_saves(self):
+        source = infobox_markdown("Left", ("my_flag [1].png", ID), [
+            ("Code_name", "a_b"), ("Time", "1. CET"), ("Big", "<!--wiki:pt=18-->Hi<!--/wiki-->")])
+        edited = _parse(source)
+        edited.find("Time").insertText("Time: zone")  # as typed into the Visual cell
+        once = _markdown(edited)
+        self.assertEqual(_markdown(_parse(once)), once)
+        self.assertEqual(once.count(f"asset:{ID}"), 1)
+        parsed = _parse(once)
+        table = parsed.find("CET").currentTable()
+        self.assertEqual(table.rows(), 4)
+        self.assertEqual(table.cellAt(1, 1).firstCursorPosition().block().text(), "a_b")
+        self.assertEqual(table.cellAt(2, 0).firstCursorPosition().block().text(), "Time: zone")
+        self.assertEqual(table.cellAt(3, 1).firstCursorPosition().block().text(), "Hi")
+
+    def test_references_are_numbered_listed_and_clickable(self):
+        viewer = Viewer()
+        self.addCleanup(viewer.close)
+        viewer.resize(400, 300)
+        source = "One.{{ref: Smith_2020}} Two.{{ref: [Web](https://example.org)}} `{{ref: code}}`"
+        viewer.render(source, self.w.images)
+        viewer.show()
+        self.app.processEvents()
+        self.assertEqual(viewer.toPlainText().split("\n"), [
+            "One.[1] Two.[2] {{ref: code}}", "References", "1. ↑ Smith_2020", "2. ↑ Web"])
+        cursor = QTextCursor(viewer.document())
+        cursor.setPosition(viewer.citations["back:1"])
+        left = viewer.cursorRect(cursor)
+        cursor.movePosition(QTextCursor.MoveOperation.NextCharacter)
+        click = QPoint((left.x() + viewer.cursorRect(cursor).x()) // 2, left.center().y())
+        QTest.mouseClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=click)
+        self.assertEqual(viewer.textCursor().block().text(), "1. ↑ Smith_2020")
+        self.assertEqual(_markdown(_parse(_markdown(_parse(source)))), _markdown(_parse(source)))
+
+    def test_canvas_picture_survives_visual_editing(self):
+        block = canvas.dumps([{"type": "card", "color": "#000000", "x": 0, "y": 0, "text": "a_b <!--/wiki-->"}])
+        source = f"Before.\n\n```\ncode\n```\n\n{block}\n\nAfter."
+        self.w.load(source, {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.dialog.assert_not_called()
+        self.assertNotIn("wiki-canvas", self.w.visual.toPlainText())
+        self.w.visual.moveCursor(QTextCursor.MoveOperation.End)
+        self.w.visual.insertPlainText(" typed")
+        self.assertEqual(self.w.source(), source + " typed")
+        damaged = "```wiki-canvas\n[{\"type\":\"nope\"}]\n```"
+        self.assertIn("nope", _parse(damaged).toPlainText())
+
     def test_delete_table_cancel_and_undo(self):
         original = "Before\n\n| Item |\n| --- |\n| Value |\n\nAfter"
         self.dialog.return_value = QMessageBox.StandardButton.Ok
@@ -376,6 +450,76 @@ class EditorTests(unittest.TestCase):
                     baseline = text
                 self.assertAlmostEqual(text, baseline * factor, delta=3)
         self.assertEqual(self.w.source(), source)
+
+    def test_heading_fold_click_hides_nested_section_and_reveal_restores_it(self):
+        viewer = Viewer()
+        self.addCleanup(viewer.close)
+        viewer.resize(400, 300)
+        viewer.render("# Overview\n\nIntro.\n\n## Details\n\nDetail text.\n\n## Notes\n\nNote text.",
+                     self.w.images)
+        viewer.show()
+        self.app.processEvents()
+        doc = viewer.document()
+        overview = doc.begin()
+        intro, details, detail_text, notes = (doc.findBlockByNumber(i) for i in (1, 2, 3, 4))
+        rect = viewer.cursorRect(QTextCursor(overview))
+        QTest.mouseClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        self.assertEqual(overview.userState(), 1)
+        for block in (intro, details, detail_text, notes):
+            self.assertFalse(block.isVisible())
+        QTest.mouseClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        self.assertEqual(overview.userState(), -1)
+        for block in (intro, details, detail_text, notes):
+            self.assertTrue(block.isVisible())
+        below = QPoint(rect.center().x(), viewer.viewport().height() - 5)
+        viewer._toggle_fold(notes)
+        QTest.mouseClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=below)
+        self.assertEqual(notes.userState(), 1)  # empty space below a heading does not toggle it
+        viewer._toggle_fold(notes)
+        # Folding a subsection only hides its own content, not a following sibling heading.
+        viewer._toggle_fold(details)
+        self.assertFalse(detail_text.isVisible())
+        self.assertTrue(notes.isVisible())
+        viewer._toggle_fold(overview)
+        self.assertFalse(notes.isVisible())
+        self.assertFalse(details.isVisible())  # hidden transitively by the folded ancestor
+        viewer.reveal(notes.position())
+        self.assertTrue(notes.isVisible())
+        self.assertTrue(details.isVisible())
+        self.assertFalse(detail_text.isVisible())  # the inner fold survives unfolding its ancestor
+
+    def test_folding_collapses_tables_infoboxes_and_quote_shading(self):
+        viewer = Viewer()
+        self.addCleanup(viewer.close)
+        viewer.resize(400, 400)
+        viewer.render("## One\n\n" + infobox_markdown("Right", None, [("Capital", "Paris")])
+                      + "\n\n| A |\n| --- |\n| 1 |\n\n> quoted\n\n## Two\n\nEnd.", self.w.images)
+        viewer.show()
+
+        def picture():
+            self.app.processEvents()
+            return viewer.viewport().grab().toImage()
+
+        def heights():
+            doc = viewer.document()
+            return [doc.documentLayout().frameBoundingRect(t).height() for t in doc.rootFrame().childFrames()]
+
+        opened, sizes = picture(), heights()
+        viewer._toggle_fold(viewer.document().begin())
+        folded = picture()
+        self.assertEqual(heights(), [0, 0])
+        plain = Viewer()
+        self.addCleanup(plain.close)
+        plain.resize(400, 400)
+        plain.render("## One\n\n## Two\n\nEnd.", self.w.images)
+        plain.show()
+        self.app.processEvents()
+        # Nothing but the two headings and the remaining text is drawn: no grid lines or shading.
+        colours = lambda image: {image.pixel(x, y) for x in range(image.width()) for y in range(image.height())}
+        self.assertLessEqual(colours(folded), colours(plain.viewport().grab().toImage()))
+        viewer._toggle_fold(viewer.document().begin())
+        self.assertEqual(picture(), opened)
+        self.assertEqual(heights(), sizes)
 
     def test_click_zoomed_image_opens_independent_preview(self):
         from PyQt6.QtWidgets import QGraphicsView

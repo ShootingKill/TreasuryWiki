@@ -4,28 +4,43 @@ import re
 import unicodedata
 from functools import partial
 
-from PyQt6.QtCore import QObject, QPoint, QPointF, QSignalBlocker, QSizeF, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import (
+    QObject, QPoint, QPointF, QRectF, QRegularExpression, QSignalBlocker, QSizeF, Qt, QUrl, pyqtSignal,
+)
 from PyQt6.QtGui import (
     QColor, QContextMenuEvent, QDesktopServices, QImage, QPainter, QPixmap, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument,
-    QTextDocumentFragment, QTextFormat, QTextListFormat, QTextObjectInterface,
+    QTextDocumentFragment, QTextFormat, QTextFrameFormat, QTextImageFormat, QTextLength, QTextListFormat, QTextObjectInterface, QTextTableFormat,
 )
 from PyQt6.QtWidgets import (
-    QColorDialog, QDialog, QFontComboBox, QGraphicsScene, QGraphicsView, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
+    QApplication, QColorDialog,  QDialog, QFontComboBox, QGraphicsScene, QGraphicsView, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QToolButton,
     QTabBar, QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
+
+import board
+import canvas
 
 
 _ID = r"([0-9a-fA-F]{32})"
 _FEATURE = QTextDocument.MarkdownFeature
 _PROP = QTextFormat.Property
 _IMAGE = QTextFormat.ObjectTypes.UserObject.value
+_CANVAS = "canvas:page"
+_DRAWING = QTextFormat.Property.UserProperty.value + 1  # A canvas picture keeps its source block here.
+_MAXWIDTH = _DRAWING + 1  # Keeps pictures inside an infobox.
 _TABLE = "| Column A | Column B |\n| --- | --- |\n| Value | Value |"
 _ALIGN = {"Left": Qt.AlignmentFlag.AlignLeft, "Center": Qt.AlignmentFlag.AlignHCenter,
           "Right": Qt.AlignmentFlag.AlignRight}
 _VERTICAL = QTextCharFormat.VerticalAlignment
 _SCRIPT = {"Superscript": _VERTICAL.AlignSuperScript, "Subscript": _VERTICAL.AlignSubScript}
-_STYLE = re.compile(r"<!--wiki:(?!align=|indent=)([a-zA-Z0-9=;]{1,1024})-->(.*?)<!--/wiki-->")
+_STYLE = re.compile(r"<!--wiki:(?!align=|indent=|infobox=)([a-zA-Z0-9=;]{1,1024})-->(.*?)<!--/wiki-->")
+_INFOBOX = re.compile(r"<!--wiki:infobox=(Left|Right)-->\r?\n(.*?)^<!--/wiki-->[ \t\r]*$",
+                      re.DOTALL | re.MULTILINE)
+_SENTINEL = re.compile("\ue000(\\d+)\ue000")
+_SIDE = {"Left": QTextFrameFormat.Position.FloatLeft, "Right": QTextFrameFormat.Position.FloatRight}
+_FACT = re.compile(r"!\[(.*)\]\((asset:[0-9a-fA-F]{32})\)")
+_TOKEN = r"<!--.*?-->|\]\([^)]*\)"  # Colons inside these do not separate a fact.
+_ASSET = re.compile(r"!\[((?:\\.|(?!!\[|\]\()[^\\\n])*?)\]\((asset:[0-9a-fA-F]{32})\)")
 
 
 def _quote_format(level):
@@ -126,11 +141,12 @@ class _Images(QObject, QTextObjectInterface):
         self.cache = {}
 
     def image(self, fmt):
-        name = fmt.stringProperty(_PROP.ImageName)
+        drawing = fmt.stringProperty(_DRAWING)
+        name = drawing or fmt.stringProperty(_PROP.ImageName)
         if name not in self.cache:
             match = re.fullmatch("asset:" + _ID, name)
             raw = self.data.get(match[1], b"") if match else b""
-            image = QImage()
+            image = board.render(canvas.load(drawing)) if drawing else QImage()
             if raw.startswith(b"\x89PNG\r\n\x1a\n"):
                 image.loadFromData(raw, "PNG")
             elif raw.startswith(b"\xff\xd8\xff"):
@@ -144,8 +160,9 @@ class _Images(QObject, QTextObjectInterface):
         if image.isNull():
             return QSizeF(140, 24) * scale
         size = QSizeF(image.size())
-        if size.width() > 640:
-            size.scale(640, size.height(), Qt.AspectRatioMode.KeepAspectRatio)
+        limit = fmt.intProperty(_MAXWIDTH) or 640
+        if size.width() > limit:
+            size.scale(limit, size.height(), Qt.AspectRatioMode.KeepAspectRatio)
         return size * scale
 
     def drawObject(self, painter, rect, doc, pos, fmt):
@@ -176,10 +193,113 @@ def _web_url(address: str) -> QUrl | None:
     return None
 
 
+def _alt_text(alt):
+    # Qt splits one image into several when its label contains Markdown syntax.
+    return re.sub(r"[\\\[\]*`&]|(?<![^\W_])_|_(?![^\W_])", "", re.sub(r"\\(.)", r"\1", alt))
+
+
+def infobox_markdown(side, image, facts):
+    """Build the custom block inserted for Edit > Insert > Infobox."""
+    lines = [f"<!--wiki:infobox={side}-->"]
+    if image:
+        name, key = image
+        lines.append(f"![{_alt_text(name)}](asset:{key})")
+    for key, value in facts:
+        lines.append(f"{key.strip()}: {value.strip()}")
+    lines.append("<!--/wiki-->")
+    return "\n".join(lines)
+
+
+def _extract_infoboxes(text):
+    # Pull floated infoboxes out before Qt's Markdown parser sees them; they use
+    # a layout (floating frame, merged image row) that pipe-table syntax can't express.
+    boxes = []
+
+    def replace(match):
+        boxes.append((match[1], match[2]))
+        return f"\ue000{len(boxes) - 1}\ue000"
+
+    return _INFOBOX.sub(replace, text), boxes
+
+
+def _box_rows(body):
+    # A one-item row is a full-width image; a two-item row is a key and value.
+    rows = []
+    for line in body.split("\n"):
+        line = re.sub(r"<!--wiki:(?:align|indent)=\w+-->", "", line).strip()
+        if _FACT.fullmatch(line):
+            rows.append((line,))
+        else:
+            key, value = re.match(rf"((?:{_TOKEN}|[^:])*):?(.*)", line).groups()
+            if key.strip() or value.strip():
+                rows.append((key.strip(), value.strip()))
+    return rows
+
+
+def _insert_markdown(cursor, text, width, bold=False):
+    # The prefix stops values such as "1. a" or "# b" becoming lists or headings.
+    doc = _parse("x " + text)
+    skip = 2
+    for run in _runs(doc.begin()):
+        piece = run.text()[skip:]
+        skip = max(0, skip - len(run.text()))
+        if piece:
+            fmt = run.charFormat()
+            if bold:
+                fmt.setFontWeight(700)
+            if fmt.objectType() == _IMAGE:
+                fmt.setProperty(_MAXWIDTH, width)
+            cursor.insertText(piece, fmt)
+
+
+def _insert_infoboxes(doc, boxes):
+    hits = []
+    block = doc.begin()
+    while block.isValid():
+        match = _SENTINEL.fullmatch(block.text())
+        if match:
+            hits.append((block.position(), block.position() + len(block.text()), int(match[1])))
+        block = block.next()
+    for start, end, index in reversed(hits):
+        side, body = boxes[index]
+        rows = _box_rows(body)
+        cursor = QTextCursor(doc)
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        if not rows:
+            continue
+        
+        fmt = QTextTableFormat()
+        fmt.setPosition(_SIDE[side])
+        fmt.setWidth(QTextLength(QTextLength.Type.FixedLength, 220))
+        fmt.setBorder(1)
+        fmt.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+        fmt.setCellPadding(6)
+        fmt.setCellSpacing(0)
+        fmt.setMargin(10)
+        table = cursor.insertTable(len(rows), 2, fmt)
+        for row, content in enumerate(rows):
+            if len(content) == 1:
+                table.mergeCells(row, 0, 1, 2)
+            for col, text in enumerate(content):
+                _insert_markdown(table.cellAt(row, col).firstCursorPosition(), text,
+                                 width=176 if len(content) == 1 else 80,
+                                 bold=len(content) == 2 and col == 0)
+
+
 def _parse(text):
     # Never lay out an untrusted native image, even in an insertion fragment.
     doc = _Document()
     doc.setLayoutEnabled(False)
+    text, boxes = _extract_infoboxes(text)
+    text = _ASSET.sub(lambda m: f"![{_alt_text(m[1])}]({m[2]})", text)
+    try:
+        drawing = canvas.BLOCK.search(text) if canvas.load(text) is not None else None
+    except ValueError:
+        drawing = None  # Show a damaged canvas block as written.
+    if drawing:
+        text = f"{text[:drawing.start()]}\n\n![Canvas]({_CANVAS})\n\n{text[drawing.end():]}"
     doc.setMarkdown(text, _FEATURE.MarkdownDialectGitHub | _FEATURE.MarkdownNoHTML)
     block = doc.begin()
     replacements = []
@@ -191,6 +311,8 @@ def _parse(text):
             fmt = run.charFormat()
             if fmt.isImageFormat():
                 fmt.setObjectType(_IMAGE)
+                if drawing and fmt.toImageFormat().name() == _CANVAS:
+                    fmt.setProperty(_DRAWING, drawing[0].rstrip())
                 replacements.append((run.position(), run.length(), fmt))
             elif fmt.anchorHref().lower().startswith(("http://", "https://")):
                 # Qt's GitHub dialect also creates anchors for bare addresses.
@@ -211,6 +333,8 @@ def _parse(text):
         while block.isValid():
             _restore_styles(block)
             block = block.next()
+    if boxes:
+        _insert_infoboxes(doc, boxes)
     doc.clearUndoRedoStacks()
     doc.setModified(False)
     return doc
@@ -230,8 +354,11 @@ def _inline(block, header=False):
     for run in _runs(block):
         fmt = run.charFormat()
         raw = run.text()
+        if fmt.objectType() == _IMAGE and fmt.stringProperty(_DRAWING):
+            parts.append(f"\n{fmt.stringProperty(_DRAWING)}\n")
+            continue
         if fmt.objectType() == _IMAGE:
-            alt = _escape(fmt.stringProperty(_PROP.ImageAltText))
+            alt = _alt_text(fmt.stringProperty(_PROP.ImageAltText))
             text = f"![{alt}]({fmt.stringProperty(_PROP.ImageName)})" * len(raw)
         elif fmt.fontFixedPitch():
             ticks = "`" * (1 + max(map(len, re.findall("`+", raw)), default=0))
@@ -248,7 +375,17 @@ def _inline(block, header=False):
         if fmt.anchorHref():
             text = f"[{text}]({fmt.anchorHref()})"
         parts.append(_styled(text, fmt))
-    return "".join(parts)
+    return "".join(parts).strip("\n")
+
+
+def _cell(cell, header=False):
+    first = cell.firstCursorPosition().block()
+    last = cell.lastCursorPosition().block()
+    values = [_inline(first, header)]
+    while first != last:
+        first = first.next()
+        values.append(_inline(first, header))
+    return " ".join(values)
 
 
 def _markdown(doc):
@@ -260,21 +397,31 @@ def _markdown(doc):
         table = QTextCursor(block).currentTable()
         fmt = block.blockFormat()
         listing = block.textList()
+        if not (table or listing or block.text() or fmt.headingLevel() or fmt.hasProperty(_PROP.BlockCodeFence)
+                or fmt.intProperty(_PROP.BlockQuoteLevel)):
+            # Qt pads tables with empty paragraphs, which Markdown would ignore anyway.
+            block = block.next()
+            continue
         if lines and (not listing or listing != previous_list):
             lines.append("")
         previous_list = listing
+        if table and table.format().position() != QTextFrameFormat.Position.InFlow:
+            side = "Left" if table.format().position() == QTextFrameFormat.Position.FloatLeft else "Right"
+            parts = [f"<!--wiki:infobox={side}-->"]
+            for row in range(table.rows()):
+                cell = table.cellAt(row, 0)
+                if cell.columnSpan() > 1:
+                    parts.append(_cell(cell))
+                    continue
+                key = re.sub(rf"({_TOKEN})|:", lambda m: m[1] or "&#58;", _cell(cell, header=True))
+                parts.append(f"{key}: {_cell(table.cellAt(row, 1))}")
+            parts.append("<!--/wiki-->")
+            lines.append("\n".join(parts))
+            block = table.lastCursorPosition().block().next()
+            continue
         if table:
             for row in range(table.rows()):
-                cells = []
-                for col in range(table.columns()):
-                    cell = table.cellAt(row, col)
-                    first = cell.firstCursorPosition().block()
-                    last = cell.lastCursorPosition().block()
-                    values = [_inline(first, row == 0)]
-                    while first != last:
-                        first = first.next()
-                        values.append(_inline(first, row == 0))
-                    cells.append(" ".join(values))
+                cells = [_cell(table.cellAt(row, col), row == 0) for col in range(table.columns())]
                 lines.append("| " + " | ".join(cells) + " |")
                 if row == 0:
                     lines.append("|" + " --- |" * table.columns())
@@ -340,7 +487,7 @@ class _Edit(QTextEdit):
             if rect.top() > self.viewport().height():
                 break
             fmt = block.blockFormat()
-            if fmt.intProperty(_PROP.BlockQuoteLevel):
+            if block.isVisible() and fmt.intProperty(_PROP.BlockQuoteLevel):
                 rect.setLeft(int(fmt.leftMargin() + fmt.indent() * self.document().indentWidth()) - 16)
                 rect.setRight(self.viewport().width() - 6)
                 rect.adjust(0, -4, 0, 4)
@@ -441,17 +588,178 @@ class _ImagePreview(QDialog):
         self.view.fitInView(self.view.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
 
+_FOLD_GUTTER = 22
+_FOLDED, _EXPANDED = "▸", "▾"
+
+
+def _footnotes(doc):
+    """Number each {{ref: ...}} and list them under References; return click targets."""
+    pattern = QRegularExpression(r"\{\{ref:\s*(.+?)\s*\}\}")
+    marks = []
+    found = doc.find(pattern)
+    while not found.isNull():
+        if not (found.blockFormat().hasProperty(_PROP.BlockCodeFence) or found.charFormat().fontFixedPitch()):
+            marks.append(found)
+        found = doc.find(pattern, found)
+    if not marks:
+        return {}
+    notes = []
+    for mark in marks:
+        text = mark.selectedText()
+        inner = QTextCursor(doc)
+        inner.setPosition(mark.selectionStart() + len(re.match(r"\{\{ref:\s*", text)[0]))
+        inner.setPosition(mark.selectionEnd() - len(re.search(r"\s*\}\}$", text)[0]),
+                          QTextCursor.MoveMode.KeepAnchor)
+        notes.append(inner.selection())
+
+    def link(href):
+        fmt = QTextCharFormat()
+        fmt.setAnchor(True)
+        fmt.setAnchorHref(href)
+        fmt.setForeground(QApplication.palette().link())
+        return fmt
+
+    for number, mark in enumerate(marks, 1):
+        fmt = link(f"cite:{number}")
+        fmt.setVerticalAlignment(_VERTICAL.AlignSuperScript)
+        mark.insertText(f"[{number}]", fmt)
+
+    levels, block = [], doc.begin()
+    while block.isValid():
+        levels.append(block.blockFormat().headingLevel())
+        block = block.next()
+    paragraph, heading = QTextBlockFormat(), QTextCharFormat()
+    paragraph.setHeadingLevel(min(filter(None, levels), default=2))
+    paragraph.setTopMargin(18)
+    heading.setFontWeight(700)
+    heading.setProperty(_PROP.FontSizeAdjustment, 2)
+    end = QTextCursor(doc)
+    end.movePosition(QTextCursor.MoveOperation.End)
+    end.insertBlock(paragraph, heading)
+    end.insertText("References", heading)
+    targets = {}
+    for number, (mark, note) in enumerate(zip(marks, notes), 1):
+        end.insertBlock(QTextBlockFormat(), QTextCharFormat())
+        targets[f"cite:{number}"] = end.position()
+        targets[f"back:{number}"] = mark.position() - 1
+        end.insertText(f"{number}. ", QTextCharFormat())
+        end.insertText("↑", link(f"back:{number}"))
+        end.insertText(" ", QTextCharFormat())
+        end.insertFragment(note)
+    return targets
+
+
 class Viewer(_Edit):
     def __init__(self):
         super().__init__()
         self.setReadOnly(True)
         self.setFrameShape(QTextEdit.Shape.NoFrame)
         self.setPlaceholderText("This page is empty. Choose Edit to start writing.")
+        self.citations = {}
+
+    def render(self, text, images):
+        # Reserve a left gutter on each heading for its fold triangle; folds reset on reload.
+        super().render(text, images)
+        doc = self.document()
+        self._collapsed = {}  # Original formats of the tables hidden by folds.
+        self.citations = _footnotes(doc)
+        cursor = QTextCursor(doc)
+        block = doc.begin()
+        while block.isValid():
+            if block.blockFormat().headingLevel():
+                fmt = block.blockFormat()
+                fmt.setLeftMargin(fmt.leftMargin() + _FOLD_GUTTER)
+                cursor.setPosition(block.position())
+                cursor.setBlockFormat(fmt)
+            block = block.next()
+        doc.clearUndoRedoStacks()
+        doc.setModified(False)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self.viewport())
+        layout = self.document().documentLayout()
+        scroll = self.verticalScrollBar().value()
+        block = self.document().begin()
+        while block.isValid():
+            if block.isVisible() and block.blockFormat().headingLevel():
+                rect = layout.blockBoundingRect(block).translated(0, -scroll)
+                if rect.bottom() >= 0 and rect.top() <= self.viewport().height():
+                    gutter = QRectF(rect.left(), rect.top(), block.blockFormat().leftMargin(), rect.height())
+                    painter.drawText(gutter.toRect(), Qt.AlignmentFlag.AlignCenter,
+                                     _FOLDED if block.userState() == 1 else _EXPANDED)
+            block = block.next()
+        painter.end()
+
+    def _toggle_fold(self, heading):
+        heading.setUserState(-1 if heading.userState() == 1 else 1)
+        self._apply_folds()
+
+    def _apply_folds(self):
+        # Recompute every block's visibility from each heading's own fold flag, so a
+        # subsection's fold state survives collapsing or expanding an ancestor heading.
+        stack = []
+        block = self.document().begin()
+        while block.isValid():
+            level = block.blockFormat().headingLevel()
+            hidden = any(folded for parent_level, folded in stack if parent_level < level) if level \
+                else any(folded for _, folded in stack)
+            block.setVisible(not hidden)
+            if level:
+                stack = [s for s in stack if s[0] < level]
+                stack.append((level, block.userState() == 1))
+            block = block.next()
+        doc = self.document()
+        # Qt draws a table's grid even when its text is hidden, so collapse the frame too.
+        for index, table in enumerate(doc.rootFrame().childFrames()):
+            hidden = not table.firstCursorPosition().block().isVisible()
+            if hidden and index not in self._collapsed:
+                self._collapsed[index] = table.format()
+                flat = table.format()
+                for setter in (flat.setBorder, flat.setCellPadding, flat.setCellSpacing, flat.setPadding,
+                               flat.setMargin):
+                    setter(0)
+                table.setFormat(flat)
+            elif not hidden and index in self._collapsed:
+                table.setFormat(self._collapsed.pop(index))
+        doc.markContentsDirty(0, doc.characterCount())
+        self.viewport().update()
+
+    def reveal(self, position):
+        # Unfold any ancestor heading whose collapsed section hides this position.
+        stack = []
+        block = self.document().begin()
+        while block.isValid() and block.position() <= position:
+            level = block.blockFormat().headingLevel()
+            if level:
+                stack = [h for h in stack if h.blockFormat().headingLevel() < level]
+                stack.append(block)
+            block = block.next()
+        for heading in stack:
+            heading.setUserState(-1)
+        self._apply_folds()
+
+    def jump(self, position):
+        self.reveal(position)
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
 
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
-        if (event.button() != Qt.MouseButton.LeftButton or self.textCursor().hasSelection()
-                or self.anchorAt(event.position().toPoint())):
+        if event.button() != Qt.MouseButton.LeftButton or self.textCursor().hasSelection():
+            return
+        href = self.anchorAt(event.position().toPoint())
+        if href:
+            if href in self.citations:
+                self.jump(self.citations[href])
+            return
+        heading = self.cursorForPosition(event.position().toPoint()).block()
+        scrolled = event.position() + QPointF(0, self.verticalScrollBar().value())
+        rect = self.document().documentLayout().blockBoundingRect(heading)
+        if heading.blockFormat().headingLevel() and rect.top() <= scrolled.y() <= rect.bottom():
+            self._toggle_fold(heading)
             return
         point = event.position() + QPointF(self.horizontalScrollBar().value(), self.verticalScrollBar().value())
         doc = self.document()
@@ -475,6 +783,7 @@ class Editor(QWidget):
     follow = pyqtSignal(str)
     pickLink = pyqtSignal()
     pickImage = pyqtSignal()
+    pickInfobox = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -508,6 +817,7 @@ class Editor(QWidget):
             ("Quote", "❝ Quote", "Ctrl+Shift+Q"), ("Link", "Link", "Ctrl+K"),
             ("Web link", "Web link", "Ctrl+Shift+K"),
             ("Image", "Image", "Ctrl+Shift+I"), ("Table", "▦ Table", "Ctrl+Shift+T"),
+            ("Infobox", "☐ Infobox", "Ctrl+Shift+B"), ("Reference", "[1] Ref", "Ctrl+Shift+R"),
             ("Symbols", "Ω Symbols", "Ctrl+M"),
         ):
             if name == "Bullets":
@@ -594,7 +904,7 @@ class Editor(QWidget):
         for name in ("Heading", "Heading 2", "Heading 3", "Bullets", "Numbered", "Quote"):
             formatting.addAction(commands[name])
         insert = menu.addMenu("Insert")
-        for name in ("Link", "Web link", "Image", "Symbols"):
+        for name in ("Link", "Web link", "Image", "Infobox", "Reference", "Symbols"):
             insert.addAction(commands[name])
         if not in_table:
             insert.addAction(commands["Table"])
@@ -695,9 +1005,13 @@ class Editor(QWidget):
             return
         cell = table.cellAt(cursor)
         row, col = cell.row(), cell.column()
+        infobox = table.format().position() != QTextFrameFormat.Position.InFlow
+        if infobox and "olumn" in option:
+            QMessageBox.information(self, "Edit table", "An infobox always has two columns.")
+            return
         if option.startswith("Delete"):
             if (option == "Delete column" and table.columns() == 1
-                    or option == "Delete row" and table.rows() <= 2):
+                    or option == "Delete row" and table.rows() <= (1 if infobox else 2)):
                 QMessageBox.information(self, "Edit table", "Keep a header, one data row and one column.")
                 return
             if QMessageBox.question(self, "Edit table", option + " including its contents?",
@@ -937,6 +1251,32 @@ class Editor(QWidget):
             self.stack.currentWidget().insertPlainText(chr(code))
         self.stack.currentWidget().setFocus()
 
+    def _reference(self):
+        text, ok = QInputDialog.getText(self, "Reference", "Source or note")
+        text = text.replace("}}", "").strip()
+        if ok and text:
+            edit = self.stack.currentWidget()
+            cursor = edit.textCursor()
+            cursor.setPosition(cursor.selectionEnd())
+            edit.setTextCursor(cursor)
+            marker = f"{{{{ref: {text}}}}}"
+            if edit is self.raw:
+                cursor.insertText(marker)
+            else:
+                # Insert directly: escaping such as "\_" would otherwise ask to review the conversion.
+                parsed = _parse(marker)
+                for run in _runs(parsed.begin()):
+                    cursor.insertText(run.text(), run.charFormat())
+
+    def replace_source(self, text):
+        """Replace the whole draft as one edit, keeping the current editing surface."""
+        mode = self.tabs.currentIndex()
+        self.tabs.setCurrentIndex(self.MARKDOWN)
+        cursor = QTextCursor(self.raw.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.insertText(text)
+        self.tabs.setCurrentIndex(mode)
+
     def _web_link(self):
         label = self.selected()
         if not label.strip() or any(char in label for char in "\n\ufffc\ufdd0\ufdd1"):
@@ -975,6 +1315,10 @@ class Editor(QWidget):
             self._web_link()
         elif name == "Image":
             self.pickImage.emit()
+        elif name == "Infobox":
+            self.pickInfobox.emit()
+        elif name == "Reference":
+            self._reference()
         elif name == "Undo":
             edit.undo()
         elif name == "Redo":
