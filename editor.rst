@@ -21,6 +21,10 @@ The heading, list and Quote buttons work on whole lines in both editors: press o
 
 To align text, click its paragraph and choose Align > Left, Center or Right. An image follows its paragraph. Put the image on its own line in a separate paragraph to center it independently.
 
+To resize an image, point at it in Visual and drag the square in its bottom-right corner. The proportions stay the same, Esc cancels the drag and Ctrl+Z undoes it. This works in text, tables and infoboxes; an infobox widens to fit a larger picture. Right-click a resized image and choose Reset image size to restore it. Canvas pictures cannot be resized this way.
+
+To resize a table in Visual, drag the line to the right of a column, or drag the square at the table's bottom-right corner to resize all columns together. Rows grow to fit their text. To resize an infobox, drag its edge nearest the text or the corner square; drag the line between labels and values to change the label width. Pictures shrink with a narrower column or box. Right-click and choose Reset table size or Reset infobox size to restore the default.
+
 When editing Markdown, leave the wiki style comments in place to preserve extra formatting. Other readers may ignore these styles. If a font looks different on another PC, check whether it is installed there.
 
 Quote or indent a paragraph

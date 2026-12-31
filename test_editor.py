@@ -1,6 +1,7 @@
 """Offline widget tests, with no filesystem or network fixtures."""
 
 import os
+import re
 import unittest
 from unittest.mock import patch
 
@@ -290,6 +291,160 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(table.cellAt(1, 1).firstCursorPosition().block().text(), "a_b")
         self.assertEqual(table.cellAt(2, 0).firstCursorPosition().block().text(), "Time: zone")
         self.assertEqual(table.cellAt(3, 1).firstCursorPosition().block().text(), "Hi")
+
+    def test_dragging_a_picture_corner_resizes_it_and_the_size_is_saved(self):
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        image = QImage(120, 80, QImage.Format.Format_RGB32)
+        image.fill(QColor("red"))
+        image.save(buf, "PNG")
+        source = (infobox_markdown("Right", ("flag", ID), [("Capital", "Paris")])
+                  + f"\n\n![a](asset:{ID})\n\nEnd.")
+        self.w.resize(900, 700)
+        self.w.load(source, {ID: bytes(buf.data())})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = self.w.visual
+        document = visual.document()
+
+        def pictures():
+            return [i for i in range(document.characterCount()) if document.characterAt(i) == "\ufffc"]
+
+        def drag(position, dx, dy):
+            start = visual.picture_rect(position).bottomRight().toPoint() - QPoint(5, 5)
+            QTest.mousePress(visual.viewport(), Qt.MouseButton.LeftButton, pos=start)
+            QTest.mouseMove(visual.viewport(), start + QPoint(dx, dy))
+            QTest.mouseRelease(visual.viewport(), Qt.MouseButton.LeftButton, pos=start + QPoint(dx, dy))
+            self.app.processEvents()
+
+        drag(pictures()[1], 60, 40)  # The picture in the text.
+        self.assertIn(f"<!--wiki:width=180-->![a](asset:{ID})<!--/wiki-->", self.w.source())
+        box = document.find("Capital").currentTable()
+        drag(pictures()[0], 180, 80)  # A larger infobox picture widens the box.
+        width = visual.picture_rect(pictures()[0]).width()
+        self.assertGreater(width, 250)
+        self.assertEqual(box.format().width().rawValue(), width + 44)
+        saved = self.w.source()
+        self.assertEqual(_markdown(_parse(saved)), saved)
+
+        # Typing beside a resized picture stays ordinary text.
+        cursor = visual.textCursor()
+        cursor.setPosition(pictures()[1] + 1)
+        visual.setTextCursor(cursor)
+        visual.insertPlainText("after")
+        self.assertIn(f"![a](asset:{ID})<!--/wiki-->after", self.w.source())
+        visual.undo()
+
+        # Editing the infobox keeps the dragged size.
+        visual.setTextCursor(document.find("Capital"))
+        side, picture, sentence, facts = self.w.read_infobox()
+        self.assertEqual((picture, sentence, facts), (("flag", ID), "", "Capital: Paris"))
+        self.w.replace_infobox(infobox_markdown(side, picture, [("Capital", "Lyon")]))
+        self.assertEqual(self.w.source(), saved.replace("Paris", "Lyon"))
+        visual.undo()
+
+        visual.set_picture_width(pictures()[1], 0)
+        self.assertIn(f"\n![a](asset:{ID})\n", self.w.source())
+        visual.undo()
+        self.assertEqual(self.w.source(), saved)
+
+        self.w.tabs.setCurrentIndex(Editor.PREVIEW)
+        drag(pictures()[1], -90, -60)
+        self.assertEqual(self.w.source(), saved)
+
+    def test_dragging_table_and_infobox_lines_resizes_them_and_the_sizes_are_saved(self):
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        image = QImage(300, 200, QImage.Format.Format_RGB32)
+        image.fill(QColor("red"))
+        image.save(buf, "PNG")
+        source = (infobox_markdown("Left", ("flag", ID), [("Capital", "Paris")])
+                  + f"\n\nText.\n\n| A | B |\n| --- | --- |\n| ![cell](asset:{ID}) | two |\n\nEnd.")
+        self.w.resize(1000, 800)
+        self.w.load(source, {ID: bytes(buf.data())})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = self.w.visual
+
+        def table(index):
+            return visual.document().rootFrame().childFrames()[index]
+
+        def lines(index):
+            return [round(x) for x in visual.table_lines(table(index))[0]]
+
+        def picture_width(index):
+            position = [i for i in range(visual.document().characterCount())
+                        if visual.document().characterAt(i) == "\ufffc"][index]
+            return round(visual.picture_rect(position).width())
+
+        def drag(index, line, dx):
+            xs, _, bottom = visual.table_lines(table(index))
+            start = QPoint(round(xs[line]), round(bottom) - 12)
+            QTest.mouseMove(visual.viewport(), start)
+            QTest.mousePress(visual.viewport(), Qt.MouseButton.LeftButton, pos=start)
+            QTest.mouseMove(visual.viewport(), start + QPoint(dx, 0))
+            QTest.mouseRelease(visual.viewport(), Qt.MouseButton.LeftButton, pos=start + QPoint(dx, 0))
+            self.app.processEvents()
+
+        def size(pattern, expected):
+            found = int(re.search(pattern, self.w.source())[1])
+            self.assertAlmostEqual(found, expected, delta=1)  # Mouse positions are whole pixels.
+            return found
+
+        xs = lines(1)
+        drag(1, 1, 100 - (xs[1] - xs[0]))  # Narrowing a column shrinks its picture to fit.
+        column = size(r"\| <!--wiki:columns=(\d+),0-->A \| B \|", 100)
+        self.assertEqual(picture_width(1), column - 9)
+        drag(0, 2, 80)  # The right edge of a left-hand infobox.
+        box = size(r"<!--wiki:infobox=Left;width=(\d+)-->", 300)
+        self.assertEqual(picture_width(0), box - 44)
+        xs = lines(0)
+        drag(0, 1, 90 - (xs[1] - xs[0]))
+        label = size(rf"<!--wiki:infobox=Left;width={box};label=(\d+)-->", 90)
+        saved = self.w.source()
+        self.assertEqual(_markdown(_parse(saved)), saved)
+        self.assertEqual(_markdown(_parse(_markdown(_parse(saved)))), saved)
+
+        visual.setTextCursor(visual.document().find("Capital"))
+        side, picture, _, _ = self.w.read_infobox()
+        self.w.replace_infobox(infobox_markdown(side, picture, [("Capital", "Lyon")]))
+        self.assertEqual(self.w.source(), saved.replace("Paris", "Lyon"))
+        visual.undo()
+
+        cell = table(1).cellAt(1, 0).firstCursorPosition().position()
+        visual.set_picture_width(cell, 150)  # Widens its column.
+        self.assertIn("columns=159,0", self.w.source())
+        visual.undo()
+        visual.setTextCursor(table(1).cellAt(1, 0).firstCursorPosition())
+        self.w._table("Column right")
+        self.assertIn(f"columns={column},{column},0", self.w.source())
+        visual.undo()
+        self.assertEqual(self.w.source(), saved)
+
+        visual.set_column_widths(table(1), [])
+        visual.set_box_sizes(table(0), 0, 0)
+        self.assertNotIn("wiki:columns", self.w.source())
+        self.assertIn("<!--wiki:infobox=Left-->", self.w.source())
+
+        # Sizes survive pasting as a snippet, and folding in View mode.
+        self.w.load("", {ID: bytes(buf.data())})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.w.insert(f"# Title\n\n{saved}", confirm=False)
+        for expected in (f"columns={column},0", f"width={box};label={label}"):
+            self.assertIn(expected, self.w.source())
+        viewer = Viewer()
+        self.addCleanup(viewer.close)
+        viewer.render(f"# Title\n\n{saved}", self.w.images)
+        heading = viewer.document().begin()
+        sizes = [frame.format() for frame in viewer.document().rootFrame().childFrames()]
+        viewer._toggle_fold(heading)
+        viewer._toggle_fold(heading)
+        self.assertEqual([frame.format() for frame in viewer.document().rootFrame().childFrames()], sizes)
+
+    def test_table_after_a_quote_keeps_its_header_and_column_widths(self):
+        source = "> Note.\n\n| <!--wiki:columns=120,0-->**Year** | Event |\n| --- | --- |\n| 1 | 2 |"
+        document = _parse(source)
+        header = document.rootFrame().childFrames()[0].cellAt(0, 0)
+        self.assertEqual(header.firstCursorPosition().block().text(), "Year")
+        self.assertEqual(_markdown(document), source.replace("**", ""))  # Headers are bold anyway.
 
     def test_infobox_sentence_spans_the_box_below_the_image(self):
         sentence = "Note: opened at 5:00, see https://example.org."

@@ -5,11 +5,12 @@ import unicodedata
 from functools import partial
 
 from PyQt6.QtCore import (
-    QEvent, QMarginsF, QObject, QPoint, QPointF, QRectF, QRegularExpression, QSignalBlocker, QSizeF, Qt, QUrl,
+    QEvent, QMarginsF, QObject, QPoint, QPointF, QRectF, QRegularExpression, QSignalBlocker, QSizeF, Qt, QTimer, QUrl,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
     QColor, QContextMenuEvent, QDesktopServices, QImage, QPageLayout, QPageSize, QPainter, QPalette, QPdfWriter,
+    QPen,
     QPixmap, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextDocumentFragment, QTextFormat,
     QTextFrameFormat, QTextImageFormat, QTextLength, QTextListFormat, QTextObjectInterface, QTextTableFormat,
 )
@@ -30,17 +31,23 @@ _IMAGE = QTextFormat.ObjectTypes.UserObject.value
 _CANVAS = "canvas:page"
 _DRAWING = QTextFormat.Property.UserProperty.value + 1  # A canvas picture keeps its source block here.
 _MAXWIDTH = _DRAWING + 1  # Keeps pictures inside an infobox.
+_WIDTH = _DRAWING + 2  # The width a picture was dragged to.
+_CAP = _DRAWING + 3  # The room a picture's table column or infobox has for it.
+_BOXWIDTH, _LABEL = _DRAWING + 4, _DRAWING + 5  # Dragged infobox and label column widths.
+_BOX_WIDTH, _BOX_IMAGE, _BOX_VALUE = 220, 176, 80  # An infobox and the default pictures inside it.
+_WIDEST = {True: 400, False: 260}  # Largest dragged picture across an infobox, or beside a label.
 _TABLE = "| Column A | Column B |\n| --- | --- |\n| Value | Value |"
 _ALIGN = {"Left": Qt.AlignmentFlag.AlignLeft, "Center": Qt.AlignmentFlag.AlignHCenter,
           "Right": Qt.AlignmentFlag.AlignRight}
 _VERTICAL = QTextCharFormat.VerticalAlignment
 _SCRIPT = {"Superscript": _VERTICAL.AlignSuperScript, "Subscript": _VERTICAL.AlignSubScript}
 _STYLE = re.compile(r"<!--wiki:(?!align=|indent=|infobox=)([a-zA-Z0-9=;]{1,1024})-->(.*?)<!--/wiki-->")
-_INFOBOX = re.compile(r"<!--wiki:infobox=(Left|Right)-->\r?\n(.*?)^<!--/wiki-->[ \t\r]*$",
-                      re.DOTALL | re.MULTILINE)
+_INFOBOX = re.compile(r"<!--wiki:infobox=(Left|Right)((?:;(?:width|label)=\d{1,4})*)-->\r?\n"
+                      r"(.*?)^<!--/wiki-->[ \t\r]*$", re.DOTALL | re.MULTILINE)
+_COLUMNS = re.compile(r"<!--wiki:columns=(\d{1,4}(?:,\d{1,4}){0,63})-->")
 _SENTINEL = re.compile("\ue000(\\d+)\ue000")
 _SIDE = {"Left": QTextFrameFormat.Position.FloatLeft, "Right": QTextFrameFormat.Position.FloatRight}
-_FACT = re.compile(r"!\[(.*)\]\((asset:[0-9a-fA-F]{32})\)")
+_FACT = re.compile(r"(?:<!--wiki:[a-zA-Z0-9=;]+-->)?!\[(.*)\]\((asset:[0-9a-fA-F]{32})\)(?:<!--/wiki-->)?")
 _TOKEN = r"<!--.*?-->|\]\([^)]*\)|://|(?<=\d):(?=\d)"  # Colons inside these do not separate a fact.
 # The quote, indent, list and heading markers that can start a Markdown line.
 _LINE = re.compile(r"(?P<quote>(?:[ \t]*>[ \t]?)*)(?P<indent>[ \t]*)"
@@ -72,6 +79,8 @@ def _style_format(properties):
             fmt.setFontFamilies([family])
         elif key == "pt" and value.isdecimal() and 6 <= int(value) <= 144:
             fmt.setFontPointSize(int(value))
+        elif key == "width" and value.isdecimal() and 16 <= int(value) <= 1600:
+            fmt.setProperty(_WIDTH, int(value))
         elif key in ("ink", "mark") and re.fullmatch("[0-9a-f]{6}", value):
             setter = fmt.setForeground if key == "ink" else fmt.setBackground
             setter(QColor("#" + value))
@@ -99,6 +108,8 @@ def _styled(text, fmt):
     for name, alignment in _SCRIPT.items():
         if fmt.verticalAlignment() == alignment:
             props.append(name)
+    if fmt.objectType() == _IMAGE and fmt.intProperty(_WIDTH):
+        props.append(f"width={fmt.intProperty(_WIDTH)}")
     return f"<!--wiki:{';'.join(props)}-->{text}<!--/wiki-->" if props else text
 
 
@@ -170,7 +181,11 @@ class _Images(QObject, QTextObjectInterface):
         if image.isNull():
             return QSizeF(140, 24) * scale
         size = QSizeF(image.size()) / image.devicePixelRatio()
-        limit = min(fmt.intProperty(_MAXWIDTH) or 640, self.max_width or 100000)
+        width = fmt.intProperty(_WIDTH)
+        if width:
+            size *= width / size.width()
+        limit = min(size.width() if width else fmt.intProperty(_MAXWIDTH) or 640,
+                    fmt.intProperty(_CAP) or 100000, self.max_width or 100000)
         if size.width() > limit:
             size.scale(limit, size.height(), Qt.AspectRatioMode.KeepAspectRatio)
         return size * scale
@@ -242,7 +257,8 @@ def _extract_infoboxes(text):
     boxes = []
 
     def replace(match):
-        boxes.append((match[1], match[2]))
+        sizes = dict(pair.split("=") for pair in match[2].split(";") if pair)
+        boxes.append((match[1], match[3], {key: int(value) for key, value in sizes.items()}))
         return f"\ue000{len(boxes) - 1}\ue000"
 
     return _INFOBOX.sub(replace, text), boxes
@@ -275,10 +291,104 @@ def _insert_markdown(cursor, text, width, bold=False):
             cursor.insertText(piece, fmt)
 
 
-def _insert_box(cursor, side, rows):
+def _picture_runs(first, last):
+    block = first
+    while block.isValid() and block.position() <= last.position():
+        yield from (run for run in _runs(block) if run.charFormat().objectType() == _IMAGE)
+        block = block.next()
+
+
+def _is_box(table):
+    return table.format().position() != QTextFrameFormat.Position.InFlow
+
+
+def _cells(table):
+    """(cell, column, whether it spans the table) for each distinct cell."""
+    for row in range(table.rows()):
+        for column in range(table.columns()):
+            cell = table.cellAt(row, column)
+            if cell.column() == column:
+                yield cell, column, cell.columnSpan() > 1
+
+
+def _pictures_in(cell):
+    """(position, length, format) of a cell's pictures, collected before any format changes."""
+    runs = _picture_runs(cell.firstCursorPosition().block(), cell.lastCursorPosition().block())
+    return [(run.position(), run.length(), run.charFormat()) for run in runs]
+
+
+def _set_picture(doc, picture, properties):
+    position, length, fmt = picture
+    if all(fmt.intProperty(key) == value for key, value in properties.items()):
+        return
+    for key, value in properties.items():
+        fmt.setProperty(key, value) if value else fmt.clearProperty(key)
+    cursor = QTextCursor(doc)
+    cursor.setPosition(position)
+    cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+    cursor.setCharFormat(fmt)
+
+
+def _cell_margin(table):
+    return round(2 * table.format().cellPadding()) + 1
+
+
+def _column_widths(table):
+    """Dragged column widths of an ordinary table; 0 leaves a column to fit its content."""
+    widths = [int(length.rawValue()) if length.type() == QTextLength.Type.FixedLength else 0
+              for length in table.format().columnWidthConstraints()]
+    return (widths + [0] * table.columns())[:table.columns()]
+
+
+def _constraints(widths):
+    return [QTextLength(QTextLength.Type.FixedLength, width) if width else QTextLength() for width in widths]
+
+
+def _fit_table(table):
+    """Shrink pictures to the dragged columns of an ordinary table."""
+    widths = _column_widths(table)
+    for cell, column, _ in _cells(table):
+        room = max(16, widths[column] - _cell_margin(table)) if widths[column] else 0
+        for picture in _pictures_in(cell):
+            _set_picture(table.document(), picture, {_CAP: room})
+
+
+def _box_margin(table, spanning):
+    """The infobox width that is not available to a picture."""
+    if spanning:
+        return _BOX_WIDTH - _BOX_IMAGE
+    label = table.format().intProperty(_LABEL)
+    return label + _BOX_WIDTH - _BOX_IMAGE if label else _BOX_WIDTH - _BOX_VALUE
+
+
+def _fit_infobox(table):
+    """Size an infobox and its pictures; it widens to hold pictures dragged larger."""
+    fmt = table.format()
+    chosen, label = fmt.intProperty(_BOXWIDTH), fmt.intProperty(_LABEL)
+    pictures = [(picture, _box_margin(table, spanning), spanning)
+                for cell, _, spanning in _cells(table) for picture in _pictures_in(cell)]
+    width = chosen or _BOX_WIDTH
+    for (_, _, picture), margin, spanning in pictures:
+        if dragged := picture.intProperty(_WIDTH):
+            width = max(width, min(dragged, max(_WIDEST[spanning], chosen - margin)) + margin)
+    fmt.setWidth(QTextLength(QTextLength.Type.FixedLength, width))
+    fmt.setColumnWidthConstraints(_constraints([min(label, width - 64), 0] if label else []))
+    if fmt != table.format():
+        table.setFormat(fmt)
+    for picture, margin, spanning in pictures:
+        room = max(48, width - margin)
+        # A picture across the box follows its width; one beside a label keeps its small default.
+        _set_picture(table.document(), picture, {_CAP: room, _MAXWIDTH: room} if spanning else {_CAP: room})
+
+
+def _insert_box(cursor, side, rows, width=0, label=0):
     fmt = QTextTableFormat()
     fmt.setPosition(_SIDE[side])
-    fmt.setWidth(QTextLength(QTextLength.Type.FixedLength, 220))
+    fmt.setWidth(QTextLength(QTextLength.Type.FixedLength, _BOX_WIDTH))
+    if width:
+        fmt.setProperty(_BOXWIDTH, max(160, min(width, 600)))
+    if label:
+        fmt.setProperty(_LABEL, max(40, min(label, 536)))
     fmt.setBorder(1)
     fmt.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
     fmt.setCellPadding(6)
@@ -290,13 +400,17 @@ def _insert_box(cursor, side, rows):
             table.mergeCells(row, 0, 1, 2)
         for col, text in enumerate(content):
             _insert_markdown(table.cellAt(row, col).firstCursorPosition(), text,
-                             width=176 if len(content) == 1 else 80,
+                             width=_BOX_IMAGE if len(content) == 1 else _BOX_VALUE,
                              bold=len(content) == 2 and col == 0)
+    _fit_infobox(table)
+    return table
 
 
 def _box_markdown(table):
     side = "Left" if table.format().position() == QTextFrameFormat.Position.FloatLeft else "Right"
-    parts = [f"<!--wiki:infobox={side}-->"]
+    sizes = (("width", table.format().intProperty(_BOXWIDTH)), ("label", table.format().intProperty(_LABEL)))
+    sizes = "".join(f";{name}={value}" for name, value in sizes if value)
+    parts = [f"<!--wiki:infobox={side}{sizes}-->"]
     for row in range(table.rows()):
         cell = table.cellAt(row, 0)
         if cell.columnSpan() > 1:
@@ -318,7 +432,7 @@ def _insert_infoboxes(doc, boxes):
             hits.append((block.position(), block.position() + len(block.text()), int(match[1])))
         block = block.next()
     for start, end, index in reversed(hits):
-        side, body = boxes[index]
+        side, body, sizes = boxes[index]
         rows = _box_rows(body)
         cursor = QTextCursor(doc)
         cursor.setPosition(start)
@@ -326,7 +440,22 @@ def _insert_infoboxes(doc, boxes):
         cursor.removeSelectedText()
         if not rows:
             continue
-        _insert_box(cursor, side, rows)
+        _insert_box(cursor, side, rows, **sizes)
+
+
+def _restore_columns(doc):
+    for table in doc.rootFrame().childFrames():
+        cursor = table.cellAt(0, 0).firstCursorPosition()
+        match = _COLUMNS.match(cursor.block().text())
+        if not match:
+            continue
+        cursor.setPosition(cursor.position() + match.end(), QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        fmt = table.format()
+        widths = [max(24, min(int(width), 1200)) if int(width) else 0 for width in match[1].split(",")]
+        fmt.setColumnWidthConstraints(_constraints((widths + [0] * table.columns())[:table.columns()]))
+        table.setFormat(fmt)
+        _fit_table(table)
 
 
 def _parse(text):
@@ -370,6 +499,14 @@ def _parse(text):
         cursor.setPosition(pos)
         cursor.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
         cursor.setCharFormat(fmt)
+    for table in doc.rootFrame().childFrames():
+        # Qt's parser adds an empty line to the first cell of a table that follows a quote.
+        cell = table.cellAt(0, 0)
+        cursor = cell.firstCursorPosition()
+        if not cursor.block().text() and cursor.block() != cell.lastCursorPosition().block():
+            cursor.deleteChar()
+    if "<!--wiki:columns=" in text:
+        _restore_columns(doc)
     if "<!--wiki:" in text:
         block = doc.begin()
         while block.isValid():
@@ -458,8 +595,11 @@ def _markdown(doc):
             block = table.lastCursorPosition().block().next()
             continue
         if table:
+            widths = _column_widths(table)
             for row in range(table.rows()):
                 cells = [_cell(table.cellAt(row, col), row == 0) for col in range(table.columns())]
+                if row == 0 and any(widths):
+                    cells[0] = f"<!--wiki:columns={','.join(map(str, widths))}-->{cells[0]}"
                 lines.append("| " + " | ".join(cells) + " |")
                 if row == 0:
                     lines.append("|" + " --- |" * table.columns())
@@ -706,6 +846,411 @@ class _Edit(QTextEdit):
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if box.exec() == QMessageBox.StandardButton.Open and not QDesktopServices.openUrl(url):
             QMessageBox.warning(self, "Web link", "Could not open the default browser.")
+
+
+class _Visual(_Edit):
+    """The Visual editor, where pictures, tables and infoboxes are resized by dragging."""
+
+    images = None
+    _HANDLE = 14
+
+    def __init__(self):
+        super().__init__()
+        self._hover = None  # Document position of the picture under the mouse.
+        self._drag = None  # (mouse start, rectangle start, new width) while resizing a picture.
+        self._table = None  # (first position, grip, column) of the table under the mouse.
+        self._table_drag = None  # (mouse start x, distance moved) while resizing a table.
+        self._menu_picture = self._menu_table = None
+        self.viewport().setMouseTracking(True)
+        self.textChanged.connect(self._forget_hover)
+        self.extendMenu.connect(self._size_menu)
+
+    def render(self, text, images):
+        self._forget_hover()
+        super().render(text, images)
+        self.document().contentsChange.connect(self._changed)
+
+    def _forget_hover(self):
+        self._hover = self._drag = self._table = self._table_drag = None
+        self.viewport().update()
+
+    def _format_at(self, position):
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position + 1)
+        return cursor.charFormat()
+
+    def picture_rect(self, position):
+        """Where the picture at this document position is drawn, in viewport coordinates."""
+        doc = self.document()
+        block = doc.findBlock(position)
+        line = block.layout().lineForTextPosition(position - block.position())
+        if not line.isValid():
+            return QRectF()
+        size = self.images.intrinsicSize(doc, position, self._format_at(position))
+        corner = doc.documentLayout().blockBoundingRect(block).topLeft()
+        x = line.cursorToX(position - block.position())[0]
+        rect = QRectF(corner + QPointF(x, line.y() + line.ascent() - size.height()), size)
+        return rect.translated(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+
+    def _picture_at(self, point):
+        if self.isReadOnly():
+            return None
+        doc = self.document()
+        hit = doc.documentLayout().hitTest(point + QPointF(self.horizontalScrollBar().value(),
+                                                           self.verticalScrollBar().value()),
+                                           Qt.HitTestAccuracy.ExactHit)
+        for position in (hit, hit - 1):  # The right half of a picture hits the position after it.
+            if position >= 0 and doc.characterAt(position) == "\ufffc":
+                fmt = self._format_at(position)
+                if (fmt.objectType() == _IMAGE and not fmt.stringProperty(_DRAWING)
+                        and not self.images.image(fmt).isNull() and self.picture_rect(position).contains(point)):
+                    return position
+        return None
+
+    def _handle(self, rect):
+        return QRectF(rect.right() - self._HANDLE, rect.bottom() - self._HANDLE, self._HANDLE, self._HANDLE)
+
+    def _widest(self, position):
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        table = cursor.currentTable()
+        if table and _is_box(table):
+            spanning = table.cellAt(cursor).columnSpan() > 1
+            return max(_WIDEST[spanning], table.format().intProperty(_BOXWIDTH) - _box_margin(table, spanning))
+        return max(64, min(1600, int((self.viewport().width() - 24) / self.page_scale)))
+
+    def set_picture_width(self, position, width):
+        """Resize as one undo step; a width of 0 restores the default size."""
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        cursor.setPosition(position + 1, QTextCursor.MoveMode.KeepAnchor)
+        fmt = cursor.charFormat()
+        if width:
+            fmt.setProperty(_WIDTH, width)
+        else:
+            fmt.clearProperty(_WIDTH)
+        cursor.beginEditBlock()
+        cursor.setCharFormat(fmt)
+        table = cursor.currentTable()
+        if table and _is_box(table):
+            _fit_infobox(table)
+        elif table:
+            widths, column = _column_widths(table), table.cellAt(cursor).column()
+            if widths[column]:  # A dragged column widens with its picture.
+                widths[column] = max(widths[column], width + _cell_margin(table))
+                fmt = table.format()
+                fmt.setColumnWidthConstraints(_constraints(widths))
+                table.setFormat(fmt)
+            _fit_table(table)
+        cursor.endEditBlock()
+
+    def set_column_widths(self, table, widths):
+        """Resize table columns as one undo step; no widths fits them to their content again."""
+        cursor = table.firstCursorPosition()
+        cursor.beginEditBlock()
+        fmt = table.format()
+        if widths:
+            fmt.setColumnWidthConstraints(_constraints(widths))
+        else:
+            fmt.clearColumnWidthConstraints()
+        table.setFormat(fmt)
+        for cell, column, _ in _cells(table):
+            room = widths[column] - _cell_margin(table) if widths and widths[column] else 0
+            for picture in _pictures_in(cell):
+                if room > 0 and picture[2].intProperty(_WIDTH) > room:  # A dragged picture shrinks too.
+                    _set_picture(self.document(), picture, {_WIDTH: room})
+        _fit_table(table)
+        cursor.endEditBlock()
+
+    def set_box_sizes(self, table, width, label):
+        """Resize an infobox and its label column as one undo step; 0 restores a default."""
+        cursor = table.firstCursorPosition()
+        cursor.beginEditBlock()
+        fmt = table.format()
+        for key, value in ((_BOXWIDTH, width), (_LABEL, label)):
+            fmt.setProperty(key, value) if value else fmt.clearProperty(key)
+        table.setFormat(fmt)
+        if width or label:  # Dragged pictures shrink with the box.
+            for cell, _, spanning in _cells(table):
+                room = max(48, (width or _BOX_WIDTH) - _box_margin(table, spanning))
+                for picture in _pictures_in(cell):
+                    if picture[2].intProperty(_WIDTH) > room:
+                        _set_picture(self.document(), picture, {_WIDTH: room})
+        _fit_infobox(table)
+        cursor.endEditBlock()
+
+    def table_lines(self, table):
+        """Viewport x of each column line (None if no row shows it), and the table's top and bottom."""
+        layout = self.document().documentLayout()
+        scroll = QPointF(self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+        pad = table.format().cellPadding() * self.page_scale
+        left = pad + self.page_scale  # From a cell's text to the line before it.
+
+        def rect(cursor):
+            return layout.blockBoundingRect(cursor.block()).translated(-scroll)
+
+        first = rect(table.cellAt(0, 0).firstCursorPosition())
+        last = rect(table.cellAt(0, table.columns() - 1).firstCursorPosition())
+        xs = [first.left() - left, *[None] * (table.columns() - 1), last.right() + pad]
+        bottom = first.bottom()
+        for cell, column, _ in _cells(table):
+            if column and xs[column] is None:
+                xs[column] = rect(cell.firstCursorPosition()).left() - left
+            bottom = max(bottom, rect(cell.lastCursorPosition()).bottom())
+        return xs, first.top() - pad, bottom + pad
+
+    def _corner(self, table, xs, bottom):
+        x = xs[0] if table.format().position() == QTextFrameFormat.Position.FloatRight else xs[-1]
+        return QRectF(x - self._HANDLE / 2, bottom - self._HANDLE / 2, self._HANDLE, self._HANDLE)
+
+    def _table_at(self, point):
+        """(first position, grip, column) of the table under the mouse; grip is None away from its lines."""
+        if self.isReadOnly():
+            return None
+        layout = self.document().documentLayout()
+        scrolled = point + QPointF(self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+        for table in self.document().rootFrame().childFrames():
+            # Skip measuring tables that are nowhere near; Qt's frame box sits slightly off the drawn lines.
+            if not layout.frameBoundingRect(table).adjusted(-32, -32, 32, 32).contains(scrolled):
+                continue
+            xs, top, bottom = self.table_lines(table)
+            box = _is_box(table)
+            corner = self._corner(table, xs, bottom).contains(point)
+            if not corner and not (xs[0] - 5 <= point.x() <= xs[-1] + 5 and top <= point.y() <= bottom + 5):
+                continue
+            first = table.firstPosition()
+            if corner:
+                return first, "box" if box else "all", 0
+            if box:
+                edge = xs[0] if table.format().position() == QTextFrameFormat.Position.FloatRight else xs[-1]
+                if abs(point.x() - edge) <= 5:
+                    return first, "box", 0
+                cell = table.cellAt(self.cursorForPosition(point.toPoint()))
+                if xs[1] is not None and abs(point.x() - xs[1]) <= 4 and cell.isValid() and cell.columnSpan() == 1:
+                    return first, "label", 0
+            else:
+                for column in range(table.columns()):
+                    if abs(point.x() - xs[column + 1]) <= 4:
+                        return first, "column", column
+            return first, None, 0
+        return None
+
+    def _table_by(self, position):
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        return cursor.currentTable()
+
+    def _dragged_size(self, table, moved):
+        """The new width or column widths after the grip moved this many unscaled pixels."""
+        _, grip, column = self._table
+        xs = self.table_lines(table)[0]
+        width = int(table.format().width().rawValue())
+        if grip == "box":
+            if table.format().position() == QTextFrameFormat.Position.FloatRight:
+                moved = -moved
+            return max(160, min(round(width + moved), 600))
+        if grip == "label":
+            return max(40, min(round((xs[1] - xs[0]) / self.page_scale + moved), width - 64))
+        measured = [(right - left) / self.page_scale for left, right in zip(xs, xs[1:])]
+        if grip == "column":
+            widths = _column_widths(table)
+            widths[column] = max(24, min(round(measured[column] + moved), 1200))
+            return widths
+        total = sum(measured)
+        factor = max(24 * len(measured), total + moved) / total
+        return [max(24, min(round(size * factor), 1200)) for size in measured]
+
+    def _drop_table(self, moved):
+        table = self._table_by(self._table[0])
+        grip, size = self._table[1], self._dragged_size(table, moved)
+        fmt = table.format()
+        if grip == "box":
+            self.set_box_sizes(table, size, fmt.intProperty(_LABEL))
+        elif grip == "label":
+            width = int(fmt.width().rawValue())  # Keep a box that a picture had widened.
+            self.set_box_sizes(table, width if width != _BOX_WIDTH else fmt.intProperty(_BOXWIDTH), size)
+        else:
+            self.set_column_widths(table, size)
+
+    def _changed(self, position, removed, added):
+        doc = self.document()
+        # Pictures, or the frame marks that a resized table reports.
+        if any(doc.characterAt(i) in ("\ufffc", "\ufdd0") for i in range(position, position + added)):
+            QTimer.singleShot(0, self._relayout)
+
+    def _relayout(self):
+        # Qt's partial relayout can leave text overlapping when a float or wrapped picture changes size.
+        self.document().markContentsDirty(0, self.document().characterCount())
+        self.viewport().update()
+
+    def mousePressEvent(self, event):
+        left = event.button() == Qt.MouseButton.LeftButton
+        position = self._picture_at(event.position())
+        if left and position is not None and self._handle(self.picture_rect(position)).contains(event.position()):
+            rect = self.picture_rect(position)
+            self._hover, self._drag = position, (event.position(), rect, rect.width())
+            return
+        table = self._table_at(event.position())
+        if left and table and table[1]:
+            self._table, self._table_drag = table, (event.position().x(), 0)
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag:
+            start, rect, _ = self._drag
+            moved = event.position() - start
+            # Follow the mouse along the diagonal, so the proportions stay the same.
+            width = rect.width() * (1 + (moved.x() * rect.width() + moved.y() * rect.height())
+                                    / (rect.width() ** 2 + rect.height() ** 2))
+            width = max(32 * self.page_scale, min(width, self._widest(self._hover) * self.page_scale))
+            self._drag = start, rect, width
+            self.viewport().update()
+            return
+        if self._table_drag:
+            start = self._table_drag[0]
+            self._table_drag = start, event.position().x() - start
+            self.viewport().update()
+            return
+        super().mouseMoveEvent(event)
+        if event.buttons():
+            return
+        position = self._picture_at(event.position())
+        on_handle = position is not None and self._handle(self.picture_rect(position)).contains(event.position())
+        table = None if on_handle else self._table_at(event.position())
+        if (position, table) != (self._hover, self._table):
+            self._hover, self._table = position, table
+            self.viewport().update()
+        self.viewport().setCursor(Qt.CursorShape.SizeFDiagCursor if on_handle
+                                  else Qt.CursorShape.SizeHorCursor if table and table[1]
+                                  else Qt.CursorShape.IBeamCursor)
+
+    def mouseReleaseEvent(self, event):
+        if not (self._drag or self._table_drag):
+            super().mouseReleaseEvent(event)
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._table_drag:
+            moved = self._table_drag[1]
+            self._table_drag = None
+            if abs(moved) >= 1:
+                self._drop_table(moved / self.page_scale)
+        else:
+            _, rect, width = self._drag
+            self._drag = None
+            if abs(width - rect.width()) >= 1:
+                self.set_picture_width(self._hover, round(width / self.page_scale))
+        self.viewport().update()
+
+    def keyPressEvent(self, event):
+        if (self._drag or self._table_drag) and event.key() == Qt.Key.Key_Escape:
+            self._forget_hover()
+            return
+        super().keyPressEvent(event)
+
+    def leaveEvent(self, event):
+        if not (self._drag or self._table_drag):
+            self._forget_hover()
+        super().leaveEvent(event)
+
+    def contextMenuEvent(self, event):
+        self._menu_picture = self._picture_at(QPointF(event.pos()))
+        table = self._table_at(QPointF(event.pos()))
+        self._menu_table = table[0] if table else None
+        super().contextMenuEvent(event)
+
+    def _size_menu(self, menu):
+        resets = []
+        position = self._menu_picture
+        if position is not None and self._format_at(position).intProperty(_WIDTH):
+            resets.append(("Reset image size", partial(self.set_picture_width, position, 0)))
+        if self._menu_table is not None:
+            table = self._table_by(self._menu_table)
+            fmt = table.format()
+            if _is_box(table):
+                if fmt.intProperty(_BOXWIDTH) or fmt.intProperty(_LABEL):
+                    resets.append(("Reset infobox size", partial(self.set_box_sizes, table, 0, 0)))
+            elif any(_column_widths(table)):
+                resets.append(("Reset table size", partial(self.set_column_widths, table, [])))
+        if resets:
+            menu.addSeparator()
+        for label, reset in resets:
+            menu.addAction(label).triggered.connect(lambda checked=False, fn=reset: fn())
+
+    def _paint_size(self, painter, size, corner):
+        label = f"{size} px"
+        box = QRectF(painter.fontMetrics().boundingRect(label)).adjusted(-6, -3, 6, 3)
+        box.moveTopLeft(corner + QPointF(4, 4))
+        painter.fillRect(box, self.palette().highlight().color())
+        painter.setPen(self.palette().highlightedText().color())
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+
+    def _paint_table(self, painter):
+        """Show the line under the mouse and the corner square, or where a dragged line will go."""
+        table = self._table_by(self._table[0])
+        if table is None:
+            return
+        _, grip, column = self._table
+        xs, top, bottom = self.table_lines(table)
+        mirrored = table.format().position() == QTextFrameFormat.Position.FloatRight
+        dragging = self._table_drag is not None
+        painter.setPen(QPen(self.palette().highlight().color(), 2,
+                            Qt.PenStyle.DashLine if dragging else Qt.PenStyle.SolidLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        left, right, size = xs[0], xs[-1], None
+        if dragging:
+            size = self._dragged_size(table, self._table_drag[1] / self.page_scale)
+            if grip == "box":
+                width = right - left + (size - table.format().width().rawValue()) * self.page_scale
+                left, right = (right - width, right) if mirrored else (left, left + width)
+            elif grip == "all":
+                size, right = sum(size), left + sum(size) * self.page_scale
+        if grip in ("box", "all") and dragging:
+            painter.drawRect(QRectF(left, top, right - left, bottom - top))
+            self._paint_size(painter, size, QPointF(left, top))
+        elif grip:
+            if grip == "label":
+                x = left + size * self.page_scale if dragging else xs[1]
+            elif grip == "column":
+                size = size[column] if dragging else None
+                x = xs[column] + size * self.page_scale if dragging else xs[column + 1]
+            else:
+                x = left if mirrored and grip == "box" else right
+            painter.drawLine(QPointF(x, top), QPointF(x, bottom))
+            if dragging:
+                self._paint_size(painter, size, QPointF(x, top))
+        if not dragging:
+            painter.setPen(QPen(self.palette().highlightedText().color(), 1))
+            painter.setBrush(self.palette().highlight().color())
+            painter.drawRect(self._corner(table, xs, bottom))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.isReadOnly() or (self._hover is None and self._table is None):
+            return
+        painter = QPainter(self.viewport())
+        if self._table is not None:
+            self._paint_table(painter)
+        if self._hover is None:
+            painter.end()
+            return
+        rect = self.picture_rect(self._hover)
+        accent = self.palette().highlight().color()
+        if self._drag:
+            rect.setSize(rect.size() * (self._drag[2] / rect.width()))
+            painter.setOpacity(0.6)
+            painter.drawImage(rect, self.images.image(self._format_at(self._hover)))
+            painter.setOpacity(1)
+        painter.setPen(QPen(accent, 2, Qt.PenStyle.DashLine if self._drag else Qt.PenStyle.SolidLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(rect)
+        painter.setPen(QPen(self.palette().highlightedText().color(), 1))
+        painter.setBrush(accent)
+        painter.drawRect(self._handle(rect))
+        if self._drag:
+            self._paint_size(painter, round(rect.width() / self.page_scale), rect.topLeft())
+        painter.end()
 
 
 class _ImagePreview(QDialog):
@@ -985,6 +1530,14 @@ def export_pdf(path, title, text, images):
     store.palette, store.max_width = paper, writer.width() - 8
     doc = _parse(f"# {_escape(title)}\n\n{text}")
     doc.documentLayout().registerHandler(_IMAGE, store)
+    for table in doc.rootFrame().childFrames():
+        widths = _column_widths(table)
+        if not _is_box(table) and sum(widths) > store.max_width:  # Keep dragged columns on the paper.
+            fmt = table.format()
+            fmt.setColumnWidthConstraints(_constraints([width * store.max_width // sum(widths)
+                                                        for width in widths]))
+            table.setFormat(fmt)
+            _fit_table(table)
     _footnotes(doc)
     doc.setLayoutEnabled(True)
     doc.setPageSize(QSizeF(writer.width(), writer.height()))
@@ -1009,10 +1562,11 @@ class Editor(QWidget):
         self.insert_bar = QToolBar()
         self.styles = QToolBar()
         self.stack = QStackedWidget()
-        self.raw, self.visual = _Edit(source=True), _Edit()
+        self.raw, self.visual = _Edit(source=True), _Visual()
         for edit in (self.raw, self.visual):
             edit.imagesPasted.connect(self.imagesPasted)
         self.images = _Images(self)
+        self.visual.images = self.images
         self.stack.addWidget(self.raw)
         self.stack.addWidget(self.visual)
         layout = QVBoxLayout(self)
@@ -1238,7 +1792,7 @@ class Editor(QWidget):
         table = self._infobox_table()
         if not table:
             return None
-        side, body = _INFOBOX.match(_box_markdown(table)).groups()
+        side, _, body = _INFOBOX.match(_box_markdown(table)).groups()
         lines = [": ".join(row) if len(row) == 2 else _sentence_line(row[0]) for row in _box_rows(body)]
         # An underscore inside a word needs no escape, so show it as typed.
         lines = [re.sub(r"(?<=[^\W_])\\_(?=[^\W_])", "_", line) for line in lines]
@@ -1253,13 +1807,29 @@ class Editor(QWidget):
     def replace_infobox(self, markdown):
         """Rebuild the infobox at the Visual cursor as one undo step."""
         table = self._infobox_table()
-        side, body = _INFOBOX.match(markdown).groups()
+        side, _, body = _INFOBOX.match(markdown).groups()
         cursor = self.visual.textCursor()
         start = table.firstPosition() - 1
+        sizes = {run.charFormat().stringProperty(_PROP.ImageName): run.charFormat().intProperty(_WIDTH)
+                 for run in _picture_runs(table.firstCursorPosition().block(), table.lastCursorPosition().block())
+                 if run.charFormat().intProperty(_WIDTH)}
+        old = table.format()
+        width, label = old.intProperty(_BOXWIDTH), old.intProperty(_LABEL)
         cursor.beginEditBlock()
         table.removeRows(0, table.rows())
         cursor.setPosition(start)
-        _insert_box(cursor, side, _box_rows(body))
+        table = _insert_box(cursor, side, _box_rows(body), width, label)
+        first, last = table.firstCursorPosition().block(), table.lastCursorPosition().block()
+        # The dialog names the picture without its size, so carry the dragged width across.
+        for position, length, fmt in [(run.position(), run.length(), run.charFormat())
+                                      for run in _picture_runs(first, last)]:
+            if width := sizes.get(fmt.stringProperty(_PROP.ImageName)):
+                resize = QTextCursor(self.visual.document())
+                resize.setPosition(position)
+                resize.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+                fmt.setProperty(_WIDTH, width)
+                resize.setCharFormat(fmt)
+        _fit_infobox(table)
         cursor.endEditBlock()
         self.visual.setTextCursor(cursor)
         self.visual.setFocus()
@@ -1300,6 +1870,7 @@ class Editor(QWidget):
             table.removeRows(row, 1)
         else:
             table.removeColumns(col, 1)
+        _fit_infobox(table) if infobox else _fit_table(table)
         cursor.endEditBlock()
         cell = table.cellAt(min(row, table.rows() - 1), min(col, table.columns() - 1))
         self.visual.setTextCursor(cell.firstCursorPosition())
