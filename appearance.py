@@ -3,7 +3,7 @@ from PyQt6.QtCore import QSettings, QSize, Qt
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QListView, QMessageBox, QPushButton, QStyle, QStyledItemDelegate,
+    QListView, QMessageBox, QProxyStyle, QPushButton, QStyle, QStyledItemDelegate,
 )
 
 
@@ -42,6 +42,35 @@ QToolButton:checked, QPushButton:checked {
     border: 1px solid palette(highlight);
 }
 """
+# Fusion's own tabs barely show which one is selected on dark and paper pages.
+CLASSIC_TABS = """
+QTabBar::tab {
+    background: palette(button); color: palette(button-text);
+    border: 1px solid palette(mid); padding: 4px 10px;
+}
+QTabBar::tab:selected {
+    background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight);
+}
+"""
+
+
+class Style(QProxyStyle):
+    """Fusion, with check boxes that stay visible on every page colour."""
+
+    def __init__(self):
+        super().__init__("Fusion")
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        super().drawPrimitive(element, option, painter, widget)
+        if element in (QStyle.PrimitiveElement.PE_IndicatorCheckBox,
+                       QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck):
+            base, text = option.palette.base().color(), option.palette.text().color()
+            channels = zip(base.getRgbF()[:3], text.getRgbF()[:3])
+            painter.save()
+            painter.setPen(QColor.fromRgbF(*(0.45 * bg + 0.55 * fg for bg, fg in channels)))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(option.rect.adjusted(0, 0, -1, -1))
+            painter.restore()
 
 
 def preferences():
@@ -89,8 +118,19 @@ def apply():
             color: palette(text);
             border-radius: 0;
         }}
+        QComboBox {{ combobox-popup: 0; }}
+        QComboBox QAbstractItemView {{
+            background-color: palette(base);
+            color: palette(text);
+        }}
+        QComboBox QAbstractItemView::item {{ min-height: 22px; }}
+        QComboBox QAbstractItemView::item:selected {{
+            background-color: {selection};
+            color: palette(text);
+        }}
         """
-        app.setStyleSheet((SOFT if settings.value("interface") == "Soft" else "") + TOGGLES + navigation)
+        interface = SOFT if settings.value("interface") == "Soft" else CLASSIC_TABS
+        app.setStyleSheet(interface + TOGGLES + navigation)
 
 
 def _palette(settings: QSettings) -> QPalette:

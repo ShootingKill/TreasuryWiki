@@ -38,6 +38,15 @@ def build(pages, children=True, tags=False):
     return nodes, edges
 
 
+def nearby(nodes, edges, current):
+    """Keep only a page, its direct neighbours and the edges among them."""
+    start = nodes.index(("page", current))
+    keep = sorted({start} | {node for edge in edges if start in edge for node in edge})
+    moved = {old: new for new, old in enumerate(keep)}
+    return ([nodes[i] for i in keep],
+            {(moved[i], moved[j]): kind for (i, j), kind in edges.items() if i in moved and j in moved})
+
+
 def layout(count, edges):
     """Deterministic force-directed positions: all nodes repel and edges pull."""
     spacing = 120
@@ -122,7 +131,9 @@ class GraphDialog(QDialog):
         self.hierarchy = QCheckBox("Hierarchy (dashed)")
         self.hierarchy.setChecked(True)
         self.tags = QCheckBox("Tags (dotted)")
-        for box in (self.hierarchy, self.tags):
+        self.local = QCheckBox("Only this page's neighbours")
+        self.local.setEnabled(current in pages)
+        for box in (self.hierarchy, self.tags, self.local):
             box.toggled.connect(self.draw)
             options.addWidget(box)
         options.addStretch()
@@ -139,6 +150,8 @@ class GraphDialog(QDialog):
     def draw(self):
         self.scene.clear()
         nodes, edges = build(self.pages, self.hierarchy.isChecked(), self.tags.isChecked())
+        if self.local.isChecked():
+            nodes, edges = nearby(nodes, edges, self.current)
         points = [QPointF(*p) for p in layout(len(nodes), edges)]
         colors = self.palette()
         for (i, j), kind in edges.items():
@@ -152,7 +165,7 @@ class GraphDialog(QDialog):
         for node, point, links in zip(nodes, points, degree):
             kind, key = node
             radius = 7 + min(links, 12)
-            fill = colors.highlight() if kind == "page" else colors.mid()
+            fill = colors.highlight() if kind == "page" else colors.placeholderText()
             outline = QPen(colors.text().color(), 3) if key == self.current else QPen(Qt.PenStyle.NoPen)
             dot = self.scene.addEllipse(-radius, -radius, 2 * radius, 2 * radius, outline, fill)
             dot.setPos(point)

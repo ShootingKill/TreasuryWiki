@@ -1,5 +1,6 @@
 """Versioned, self-contained snapshots. Never extract archive paths to disk."""
 from datetime import datetime, timezone
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -22,7 +23,7 @@ MAGIC = b"WIKI-AES1"
 ID = re.compile("[a-f0-9]{32}")
 IMAGES = {".png", ".jpg", ".jpeg"}
 DOCUMENTS = {".txt", ".md", ".pdf", ".docx"}
-LINK = re.compile(r"\(wiki:([0-9a-f]{32})\)")
+LINK = re.compile(r"[(\"]wiki:([0-9a-f]{32})[)\"]")  # Markdown links and canvas page cards.
 
 
 def uid():
@@ -73,8 +74,21 @@ def valid_name(name):
             and not re.fullmatch(r"(?i:con|prn|aux|nul|com\d|lpt\d)", name.split(".")[0]))
 
 
+def _validate_page(page):
+    require(type(page) is dict and type(page["history"]) is list)
+    for rev in [page, *page["history"]]:
+        fields = {"title", "body", "tags", "parent", "saved"}
+        require(set(rev) == (fields | {"history"} if rev is page else fields))
+        require(all(isinstance(rev[k], str) for k in fields - {"tags"}))
+        require(rev["title"].strip(), "Enter a page title.")
+        require(not rev["parent"] or ID.fullmatch(rev["parent"]))
+        require(type(rev["tags"]) is list and all(isinstance(t, str) and "," not in t for t in rev["tags"]))
+        require(rev["tags"] == sorted({t.strip().casefold() for t in rev["tags"] if t.strip()}))
+
+
 def validate(data):
-    require(type(data) is dict and set(data) == set(new("")))
+    # "trash" is only present while the recycle bin holds pages, so other wikis stay readable by older releases.
+    require(type(data) is dict and set(data) - {"trash"} == set(new("")))
     require(type(data["version"]) is int and data["version"] == 1,
             "Unsupported wiki version. Open with a compatible release.")
     require(ID.fullmatch(data["id"]) and isinstance(data["name"], str) and data["name"].strip())
@@ -92,22 +106,93 @@ def validate(data):
         require(isinstance(record, dict) and all(isinstance(v, str) for v in record.values()))
         require(not record.get("file") or record["file"] in data["files"])
     for key, page in data["pages"].items():
-        require(type(page) is dict and type(page["history"]) is list)
-        for rev in [page, *page["history"]]:
-            fields = {"title", "body", "tags", "parent", "saved"}
-            require(set(rev) == (fields | {"history"} if rev is page else fields))
-            require(all(isinstance(rev[k], str) for k in fields - {"tags"}))
-            require(rev["title"].strip(), "Enter a page title.")
-            require(not rev["parent"] or ID.fullmatch(rev["parent"]))
-            require(type(rev["tags"]) is list and all(isinstance(t, str) and "," not in t
-                                                      for t in rev["tags"]))
-            require(rev["tags"] == sorted({t.strip().casefold() for t in rev["tags"] if t.strip()}))
+        _validate_page(page)
         seen = set()
         while key:
             require(key in data["pages"] and key not in seen and len(seen) < 128,
                     "Missing parent, circular hierarchy or more than 128 levels.")
             seen.add(key)
             key = data["pages"][key]["parent"]
+    require(type(data.get("trash", {})) is dict)
+    for key, entry in data.get("trash", {}).items():
+        require(ID.fullmatch(key) and type(entry) is dict and set(entry) == {"deleted", "root", "pages", "files"})
+        require(isinstance(entry["deleted"], str) and entry["root"] in entry["pages"])
+        for page_key, page in entry["pages"].items():
+            require(ID.fullmatch(page_key))
+            _validate_page(page)
+        require(all(type(pages) is list and all(p in entry["pages"] for p in pages)
+                    for pages in entry["files"].values()))
+
+
+def trash_pages(data, root):
+    """Move a page and its subpages into the recycle bin."""
+    keys = subtree(data["pages"], root)
+    entry = dict(deleted=datetime.now(timezone.utc).isoformat(timespec="seconds"), root=root,
+                 pages={k: data["pages"].pop(k) for k in [k for k in data["pages"] if k in keys]}, files={})
+    for file_key, file in data["files"].items():
+        removed = [k for k in file["pages"] if k in keys]
+        if removed:
+            entry["files"][file_key] = removed
+            file["pages"] = [k for k in file["pages"] if k not in keys]
+    data.setdefault("trash", {})[uid()] = entry
+
+
+def restore_pages(data, entry_key):
+    entry = data["trash"].pop(entry_key)
+    require(not entry["pages"].keys() & data["pages"].keys(), "These pages already exist.")
+    data["pages"].update(entry["pages"])
+    # The former parent may itself have been deleted.
+    if data["pages"][entry["root"]]["parent"] not in data["pages"]:
+        data["pages"][entry["root"]]["parent"] = ""
+    for file_key, pages in entry["files"].items():
+        file = data["files"].get(file_key)
+        if file:
+            file["pages"] += [k for k in pages if k not in file["pages"]]
+    if not data["trash"]:
+        del data["trash"]
+    return entry["root"]
+
+
+def draft_path(path):
+    return path.with_name(path.name + ".draft")
+
+
+_DRAFT = b"WIKI-DRAFT1"
+_DRAFT_SALT = os.urandom(16)
+
+
+@lru_cache(maxsize=4)
+def _draft_cipher(password, salt):
+    return cipher(password, salt)  # Deriving the key once keeps frequent draft writes quick.
+
+
+def write_draft(path, draft, password=""):
+    """Keep unsaved edits beside the wiki, encrypted when the wiki is."""
+    raw = json.dumps(draft, ensure_ascii=False).encode()
+    if password:
+        nonce = os.urandom(12)
+        raw = _DRAFT + _DRAFT_SALT + nonce + _draft_cipher(password, _DRAFT_SALT).encrypt(nonce, raw, _DRAFT)
+    target = draft_path(path)
+    temp = target.with_name(target.name + ".tmp")
+    temp.write_bytes(raw)
+    os.replace(temp, target)
+
+
+def read_draft(path, password=""):
+    """The saved draft, or None if there is none. Raises ValueError if unreadable."""
+    target = draft_path(path)
+    if not target.exists():
+        return None
+    raw = read(target)
+    try:
+        if raw.startswith(_DRAFT):
+            payload = raw[len(_DRAFT):]
+            raw = _draft_cipher(password, payload[:16]).decrypt(payload[16:28], payload[28:], _DRAFT)
+        draft = json.loads(raw.decode())
+        require(all(isinstance(draft[name], str) for name in ("wiki", "page", "title", "tags", "body")))
+    except (InvalidTag, KeyError, TypeError, UnicodeError, ValueError):
+        raise ValueError("The recovery draft is damaged or uses another password.") from None
+    return draft
 
 
 def cipher(password, salt):

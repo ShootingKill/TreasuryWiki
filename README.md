@@ -99,10 +99,17 @@ Visual formatting can add comments such as `<!--wiki:align=Center-->` or
 colours use RGB hex. Keep the archive structure intact for import.
 
 Infoboxes are stored between `<!--wiki:infobox=Left-->` (or `Right`) and a
-closing `<!--/wiki-->` on its own line. References are written inline as
+closing `<!--/wiki-->` on its own line. Each line inside is an image, a
+`Key: Value` row, or a full-width sentence (prefixed `: ` if it would
+otherwise split at a colon). References are written inline as
 `{{ref: text}}`. A canvas is a `wiki-canvas` fenced code block holding a JSON
 list of items (`canvas.py` defines the fields). The archive version is still 1;
 earlier releases show these as plain text or code.
+
+Deleted pages are kept under an optional `trash` key in `wiki.json`, present
+only while the recycle bin is not empty; earlier releases reject such a wiki.
+Unsaved edits are kept in `<wiki file>.draft` (JSON, or AES-256-GCM when the
+wiki has a password) until they are saved or discarded.
 
 Password-protected snapshots use AES-256-GCM with a fresh 16-byte salt
 and 12-byte nonce per save and scrypt (N=65536, r=8, p=1). ZIP exports

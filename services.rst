@@ -10,6 +10,22 @@ Connect Gemini or OpenAI
 
 Keys are temporary unless you select Save entered key in system keyring. On a confirmed request this replaces the saved key, even if the request fails. Leave the field blank to reuse a saved key. Manage saved entries in Windows Credential Manager under wiki.services. Never put a key in a page or chat message.
 
+Adjust how AI answers
+---------------------
+
+In AI chat, choose Settings. The same settings apply to Ask AI in Research.
+
+* Instructions: what the AI is told before every question. Restore Defaults brings back the original, which tells it not to invent citations and to treat source text as data.
+* Quick questions: one per line. Pick one in the chat window to fill the question box, then edit or send it.
+* Thinking effort: Low answers faster; High suits harder questions.
+* Maximum reply length: limits the reply in tokens, roughly parts of words. Thinking counts toward it, so a small limit can leave no text.
+* Wait for a reply: how long before giving up.
+* Creativity (temperature): higher values give more varied answers.
+* Send earlier questions and answers: turn off to send each question on its own.
+* Insert the label: turn off to insert answers without the "AI draft, unverified" heading. The chat window still marks them as drafts, but the page will not.
+
+Model default leaves a choice to the provider. Some models reject Thinking effort or Creativity; choose Model default if a request fails. The review window shows your settings before anything is sent. Settings, the last provider and each provider's model ID are saved on this computer, not in the wiki. API keys are not saved there.
+
 Summarize or ask about a page
 -----------------------------
 
@@ -22,7 +38,7 @@ Check the answer and its references. Approve and insert latest answer adds only 
 Protect chat privacy
 --------------------
 
-Follow-ups include previous questions and answers, even after a provider change. Unchecking a source excludes its original text from the next turn, but replies may still quote it. Clear chat before switching providers or starting an unrelated question.
+Follow-ups include previous questions and answers, even after a provider change, unless you turn that off in Settings. Unchecking a source excludes its original text from the next turn, but replies may still quote it. Clear chat before switching providers or starting an unrelated question.
 
 Clear chat removes local history and unchecks the sources. Closing or inserting ends this conversation. Neither action recalls a request or deletes a provider's copy. Do not submit confidential material without permission.
 
@@ -61,6 +77,8 @@ Troubleshoot AI and research
 
 For a missing document, check that Browse files offers Open extracted text. Try Library > Rebuild search. Scanned PDFs require text extraction outside the wiki.
 
-For a rejected request, check connectivity, the provider, exact model ID, API key, account quota and keyring access. Try a short question with fewer sources. The app does not automatically shorten requests or switch providers. Responses over 8 MB are rejected.
+By default the app waits three minutes for an AI reply and shows the seconds waited. Some models think for a while before answering. If a request times out, try a faster model or fewer sources; the provider may still count the unanswered request.
+
+For a rejected request, choose Debug details. It appears after a failure and shows the provider, model ID, address, what the provider answered and what to try. Your API key is removed and Copy puts the report on the clipboard; read it through before sharing. Also check connectivity, the exact model ID, API key, account quota and keyring access. Try a short question with fewer sources. The app does not automatically shorten requests or switch providers. Responses over 8 MB are rejected.
 
 For a failed scholarly search, retry with one provider at a time. If AI is unavailable, local editing and manual research records still work.

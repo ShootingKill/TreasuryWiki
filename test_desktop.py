@@ -119,15 +119,19 @@ class DesktopTests(unittest.TestCase):
         def fake_exec(dialog):
             dialog.side.setCurrentText("Left")
             dialog.image.setCurrentIndex(dialog.image.findData(key))
+            dialog.sentence.setText("A flag: *blue* [new].")
             dialog.facts.setPlainText("Capital: Paris")
             return 1
 
-        with patch.object(wiki._InfoboxDialog, "exec", fake_exec):
+        w.edit_button.click()  # Visual, where generated Markdown used to prompt for review.
+        with patch.object(wiki._InfoboxDialog, "exec", fake_exec), \
+                patch.object(wiki.QMessageBox, "exec") as prompt:
             w.infobox()
+        prompt.assert_not_called()
         source_md = w.editor.source()
         self.assertIn("<!--wiki:infobox=Left-->", source_md)
         self.assertIn(f"![flag.png](asset:{key})", source_md)
-        self.assertIn("Capital: Paris", source_md)
+        self.assertIn(": A flag: *blue* \\[new\\].\nCapital: Paris", source_md)
         with patch.object(wiki._InfoboxDialog, "exec", return_value=0):
             w.infobox()
         self.assertEqual(w.editor.source(), source_md)
@@ -136,9 +140,9 @@ class DesktopTests(unittest.TestCase):
         w = self.w
 
         def draw(dialog):
-            dialog.add(dict(type="card", color="#000000", x=0, y=0, text="nebula"))
-            dialog.add(dict(type="rect", color="#000000", x=0, y=80, w=40, h=30))
-            dialog.scene.items()[0].setSelected(True)  # the newest item is on top
+            dialog.add(dict(type="card", color="#1f1f1f", x=0, y=0, text="nebula"))
+            dialog.add(dict(type="rect", color="#1f1f1f", x=0, y=120, w=48, h=36))
+            dialog.selection = {1}
             dialog.delete()
             self.assertEqual(len(dialog.records()), 1)
             dialog.undo()
@@ -161,6 +165,78 @@ class DesktopTests(unittest.TestCase):
         w.query.setText("color")
         w.search()
         self.assertEqual(w.results.count(), 0)
+
+    def test_canvas_arrows_follow_cards_and_stay_consistent(self):
+        dialog = wiki.board.CanvasDialog(self.w, [], pages={self.root: "Home"})
+        for x in (0, 480):
+            dialog.add(dict(type="card", color="#1f1f1f", x=x, y=0, text="note"))
+        dialog.commit_draft(dict(type="arrow", color="#1f1f1f", points=[[10, 10], [490, 10]]), [0, 1])
+        first, second, arrow = dialog.records()
+        self.assertEqual((arrow["from"], arrow["to"]), (first["id"], second["id"]))
+        self.assertEqual(arrow["points"][0][0], 240)  # leaves the side facing the other card
+        dialog.selection = {1}
+        dialog.nudge(0, 600)
+        moved = dialog.records()[2]["points"]
+        self.assertNotEqual(moved, arrow["points"])
+        self.assertEqual(moved[1], [600, 600])  # now enters the top of the lower card
+        dialog.undo()
+        self.assertEqual(dialog.records(), [first, second, arrow])
+        dialog.select_all()
+        dialog.duplicate()
+        copies = dialog.records()[3:]
+        self.assertEqual((copies[2]["from"], copies[2]["to"]), (copies[0]["id"], copies[1]["id"]))
+        self.assertNotIn(copies[0]["id"], (first["id"], second["id"]))
+        dialog.selection = {0}
+        dialog.delete()
+        self.assertEqual([r["type"] for r in dialog.records()], ["card", "card", "card", "arrow"])
+        dialog.selection = {0}
+        with patch.object(wiki.board.QInputDialog, "getItem", return_value=("1. Home", True)):
+            dialog.link_page()
+        self.assertEqual(dialog.records()[0]["link"], f"wiki:{self.root}")
+        self.assertEqual(wiki.canvas.load(wiki.canvas.dumps(dialog.records())), dialog.records())
+
+    def test_canvas_text_is_written_in_place_and_escape_cancels(self):
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtTest import QTest
+        dialog = wiki.board.CanvasDialog(self.w, [])
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        self.app.processEvents()
+        QTest.mouseDClick(dialog.board.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(300, 200))
+        QTest.keyClicks(dialog.textbox, "idea")
+        QTest.keyClick(dialog.textbox, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual([r["text"] for r in dialog.records()], ["idea"])
+        dialog.start_edit(0)
+        QTest.keyClicks(dialog.textbox, "changed")
+        QTest.keyClick(dialog.textbox, Qt.Key.Key_Escape)
+        self.assertEqual(dialog.records()[0]["text"], "idea")
+        self.assertTrue(dialog.isVisible())
+        dialog.new_card(dialog.board.mapToScene(QPoint(100, 100)))
+        dialog.finish_edit()
+        self.assertEqual(len(dialog.records()), 1)  # an empty card is not kept
+        dialog.undo()
+        self.assertEqual(dialog.records(), [])
+        dialog.done(0)
+
+    def test_canvas_page_card_opens_its_page_from_view(self):
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QTextCursor
+        from PyQt6.QtTest import QTest
+        w = self.w
+        card = dict(type="card", color="#1f1f1f", x=0, y=0, text="Home", link=f"wiki:{self.root}")
+        w.show()
+        w.add_page("Map", wiki.canvas.dumps([card]), "")
+        self.app.processEvents()
+        doc = w.viewer.document()
+        position = doc.toPlainText().index("\ufffc")
+        cursor = QTextCursor(doc)
+        cursor.setPosition(position + 1)
+        size = w.viewer.images.intrinsicSize(doc, position, cursor.charFormat())
+        cursor.setPosition(position)
+        centre = QPointF(w.viewer.cursorRect(cursor).topLeft()) + QPointF(size.width(), size.height()) / 2
+        QTest.mouseClick(w.viewer.viewport(), Qt.MouseButton.LeftButton, pos=centre.toPoint())
+        self.assertEqual(w.current, self.root)
+        self.assertIn("Map", w.related.item(0).text())  # the card counts as a backlink
 
     def test_canvas_cancel_asks_before_discarding(self):
         dialog = wiki.board.CanvasDialog(self.w, [])
@@ -191,6 +267,11 @@ class DesktopTests(unittest.TestCase):
         nodes, edges = wiki.graph.build(w.data["pages"], children=True, tags=True)
         self.assertEqual(len(nodes), 4)
         self.assertEqual(sorted(edges.values()), ["link", "tag", "tag"])  # a link replaces the hierarchy edge
+        w.add_page("Unrelated", "", "")
+        everything = wiki.graph.build(w.data["pages"])
+        kept, joined = wiki.graph.nearby(*everything, child)
+        self.assertEqual({key for _, key in kept}, {self.root, child})
+        self.assertEqual(list(joined.values()), ["link"])
         w.navigate(self.root)
 
         def pick(dialog):
@@ -200,6 +281,180 @@ class DesktopTests(unittest.TestCase):
         with patch.object(wiki.graph.GraphDialog, "exec", pick):
             w.graph_view()
         self.assertEqual(w.current, child)
+
+    def test_infobox_dialog_edits_the_box_at_the_cursor(self):
+        w = self.w
+        image = vault.uid()
+        body = ("Intro.\n\n" + wiki.infobox_markdown("Right", ("my_flag.png", image), [
+            ("A sentence.",), ("Code\\_name", "a\\_b"), ("Site", "[x](https://example.org)")]) + "\n\nOutro.")
+        w.add_page("Box", body, self.root)
+        w.edit_button.click()
+        w.editor.visual.setTextCursor(w.editor.visual.document().find("A sentence"))
+        seen = []
+
+        def change(dialog):
+            seen.append(dialog.values())
+            dialog.side.setCurrentText("Left")
+            dialog.sentence.setText("Changed: yes")
+            return 1
+
+        with patch.object(wiki._InfoboxDialog, "exec", change):
+            w.editor._action("Infobox")
+        self.assertEqual(seen, [("Right", image, "A sentence.", "Code_name: a_b\nSite: [x](https://example.org)")])
+        changed = body.replace("=Right", "=Left").replace("A sentence.", ": Changed: yes")
+        self.assertEqual(w.editor.source(), changed)
+        self.assertTrue(w.dirty)
+        w.editor._action("Undo")
+        self.assertIn("infobox=Right", w.editor.source())
+        self.assertIn("A sentence.", w.editor.source())
+        self.assertEqual(w.editor.source().count("infobox="), 1)
+        before = w.editor.source()
+        with patch.object(wiki._InfoboxDialog, "exec", return_value=1):
+            w.editor._action("Infobox")
+        self.assertEqual(w.editor.source(), before)
+
+    def test_unsaved_edits_are_recovered_after_a_crash(self):
+        for password in ("", "secret"):
+            with self.subTest(password=password):
+                w = self.w
+                if password:
+                    self.assertTrue(w.commit(dict(w.data), password=password))
+                w.edit_button.click()
+                w.title.setText("Unsaved title")
+                w.editor.insert("lost words")
+                w.save_draft()  # the timer does this a few seconds after typing
+                draft = vault.draft_path(self.path)
+                self.assertEqual(b"lost words" in draft.read_bytes(), not password)
+                again = wiki.Wiki()
+                self.addCleanup(again.deleteLater)
+                raw = self.path.read_bytes()
+                with patch("wiki.message", return_value=wiki.B.Yes):
+                    again.activate(self.path, vault.unpack(raw, password), password, vault.digest(raw))
+                self.assertEqual(again.title.text(), "Unsaved title")
+                self.assertIn("lost words", again.editor.source())
+                self.assertTrue(again.dirty)
+                self.assertTrue(again.save())
+                self.assertFalse(draft.exists())
+                w.dirty = False
+                w.activate(self.path, again.data, password, again.previous)
+
+    def test_discarding_edits_removes_the_draft(self):
+        w = self.w
+        w.edit_button.click()
+        w.editor.insert("temporary")
+        w.save_draft()
+        with patch("wiki.message", return_value=wiki.B.Discard):
+            self.assertTrue(w.leave())
+        self.assertFalse(vault.draft_path(self.path).exists())
+
+    def test_recycle_bin_restores_and_purges_subtrees(self):
+        w = self.w
+        attachment = self.path.with_name("a.txt")
+        attachment.write_bytes(b"data")
+        w.add_page("Parent", "", "")
+        parent = w.current
+        w.upload(True, [str(attachment)])
+        w.add_page("Child", "", parent)
+        child = w.current
+        w.navigate(parent)
+        with patch("wiki.message", return_value=wiki.B.Yes):
+            w.delete()
+        stored = vault.unpack(self.path.read_bytes())
+        self.assertEqual(set(stored["pages"]), {self.root})
+        self.assertEqual(next(iter(stored["files"].values()))["pages"], [])
+
+        def press(code):
+            return patch.object(wiki.QDialog, "exec", return_value=code)
+
+        with press(1):
+            w.recycle_bin()
+        self.assertEqual(w.current, parent)
+        self.assertEqual(w.data["pages"][child]["parent"], parent)
+        self.assertEqual(next(iter(w.data["files"].values()))["pages"], [parent])
+        self.assertNotIn("trash", vault.unpack(self.path.read_bytes()))
+        with patch("wiki.message", return_value=wiki.B.Yes):
+            w.delete()
+            with press(3):
+                w.recycle_bin()
+        self.assertNotIn("trash", w.data)
+
+    def test_revision_comparison_marks_removed_and_added_lines(self):
+        marked = wiki.diff_html("same\nold <b>", "same\nnew", False)
+        self.assertIn('#fddede;">old &lt;b&gt;', marked)
+        self.assertIn('#d9f4e2;">new', marked)
+        self.assertIn('pre-wrap;">same', marked)
+
+    def test_typing_brackets_suggests_and_links_pages(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        w = self.w
+        w.add_page("Astronomy", "", "")
+        target = w.current
+        w.add_page("Notes", "Start", "")
+        w.show()
+        w.edit_button.click()
+        for tab in (wiki.Editor.VISUAL, wiki.Editor.MARKDOWN):
+            with self.subTest(tab=tab):
+                w.editor.tabs.setCurrentIndex(tab)
+                edit = w.editor.stack.currentWidget()
+                edit.moveCursor(edit.textCursor().MoveOperation.End)
+                QTest.keyClicks(edit, " [[astr")
+                self.assertFalse(edit.suggestions.isHidden())
+                QTest.keyClick(edit, Qt.Key.Key_Return)
+                QTest.keyClicks(edit, " after")
+                self.assertTrue(edit.suggestions.isHidden())
+                self.assertIn(f"[Astronomy](wiki:{target}) after", w.editor.source())
+                self.assertNotIn("[[", w.editor.source())
+
+    def test_pasted_picture_is_stored_and_inserted_without_saving_the_draft(self):
+        from PyQt6.QtCore import QMimeData, Qt
+        from PyQt6.QtGui import QImage
+        w = self.w
+        w.edit_button.click()
+        w.editor.insert("draft text")
+        picture = QImage(8, 8, QImage.Format.Format_RGB32)
+        picture.fill(Qt.GlobalColor.red)
+        clipboard = QMimeData()
+        clipboard.setImageData(picture)
+        w.editor.visual.insertFromMimeData(clipboard)
+        key, stored = next(iter(w.data["files"].items()))
+        self.assertEqual((stored["pages"], stored["name"][-4:]), ([self.root], ".png"))
+        self.assertIn(f"(asset:{key})", w.editor.source())
+        self.assertIn("draft text", w.editor.source())
+        self.assertTrue(w.dirty)
+        self.assertEqual(vault.unpack(self.path.read_bytes())["pages"][self.root]["body"], "")
+
+    def test_template_daily_note_and_pdf(self):
+        w = self.w
+        w.add_page("Daily note", "## Plan for {{date}}", "", ["template"])
+        w.daily_note()
+        today = wiki.date.today().isoformat()
+        note = w.current
+        self.assertEqual(w.title.text(), today)
+        self.assertEqual(w.data["pages"][w.data["pages"][note]["parent"]]["title"], "Journal")
+        self.assertIn(f"## Plan for {today}", w.editor.source())
+        count = len(w.data["pages"])
+        w.navigate(self.root)
+        w.daily_note()
+        self.assertEqual((w.current, len(w.data["pages"])), (note, count))
+        pdf = self.path.with_name("note.pdf")
+        with patch("wiki.target", return_value=pdf):
+            w.export_pdf()
+        self.assertTrue(pdf.read_bytes().startswith(b"%PDF"))
+
+    def test_hover_preview_and_unlinked_mentions(self):
+        w = self.w
+        w.add_page("Galaxy", "A **huge** system of stars.{{ref: atlas}}", "")
+        galaxy = w.current
+        w.add_page("Diary", "I read about a galaxy today.", "")
+        w.add_page("Linked", f"[Galaxy](wiki:{galaxy})", "")
+        w.navigate(galaxy)
+        rows = [w.related.item(i).text() for i in range(w.related.count())]
+        self.assertEqual([r.split(" [")[0] for r in rows], ["Page: Linked", "Mention: Diary"])
+        preview = w.page_preview(galaxy)
+        self.assertIn("<b>Galaxy</b>", preview)
+        self.assertIn("A huge system of stars.", preview)
+        self.assertNotIn("atlas", preview)
 
     def test_view_preserves_unsaved_edits_and_selection_for_ai(self):
         w = self.w
@@ -385,6 +640,72 @@ class DesktopTests(unittest.TestCase):
                 self.assertNotEqual(colors[0], colors[2])
                 self.assertEqual(tags.palette().highlightedText().color(), tags.palette().text().color())
 
+    def test_dropdown_rows_tabs_and_check_boxes_stay_visible_in_every_scheme(self):
+        from collections import Counter
+        from PyQt6.QtCore import QSettings, Qt
+        from PyQt6.QtGui import QColor
+        from PyQt6.QtWidgets import QCheckBox, QComboBox, QTabBar
+        import appearance
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        settings = QSettings(str(self.path.with_suffix(".ini")), QSettings.Format.IniFormat)
+
+        def contrast(first, second):
+            return abs(first.lightness() - second.lightness())
+
+        for interface in ("Classic", "Soft"):
+            for mode in ("Light", "Dark", "Paper"):
+                with self.subTest(interface=interface, mode=mode), patch.object(
+                        appearance, "preferences", return_value=settings):
+                    settings.setValue("mode", mode)
+                    settings.setValue("interface", interface)
+                    appearance.apply()
+
+                    combo = QComboBox()
+                    combo.addItems(["first", "second", "third"])
+                    combo.show()
+                    combo.showPopup()
+                    view = combo.view()
+                    view.setCurrentIndex(combo.model().index(1, 0))
+                    self.app.processEvents()
+                    image = view.viewport().grab().toImage()
+                    scale = image.devicePixelRatio()
+
+                    def pixels(row):
+                        rect = view.visualRect(combo.model().index(row, 0))
+                        return [image.pixelColor(x, y) for x in range(int(rect.left() * scale),
+                                int(rect.right() * scale)) for y in range(int(rect.top() * scale),
+                                int(rect.bottom() * scale))]
+
+                    hovered, plain = pixels(1), pixels(2)
+                    fill = lambda colours: QColor(Counter(c.name() for c in colours).most_common(1)[0][0])
+                    self.assertNotEqual(fill(hovered), fill(plain))
+                    self.assertGreater(max(contrast(c, fill(hovered)) for c in hovered), 90)
+                    combo.hidePopup()
+                    combo.close()
+
+                    box = QCheckBox()
+                    box.setStyle(appearance.Style())
+                    box.show()
+                    self.app.processEvents()
+                    shot = box.grab().toImage()
+                    paper = shot.pixelColor(shot.width() - 1, 0)
+                    self.assertGreater(max(contrast(shot.pixelColor(x, y), paper)
+                                           for x in range(shot.width()) for y in range(shot.height())), 60)
+                    box.close()
+
+                    tabs = QTabBar()
+                    tabs.addTab("Visual")
+                    tabs.addTab("Markdown")
+                    tabs.show()
+                    self.app.processEvents()
+                    shot = tabs.grab().toImage()
+                    scale = shot.devicePixelRatio()
+                    colours = [shot.pixelColor(int((tabs.tabRect(i).left() + 6) * scale),
+                                               int(tabs.tabRect(i).center().y() * scale)) for i in (0, 1)]
+                    self.assertGreater(contrast(*colours), 30)
+                    tabs.close()
+
     def test_menu_hover_and_checked_backgrounds_are_distinct(self):
         from PyQt6.QtCore import QPoint, QSettings
         import appearance
@@ -533,6 +854,38 @@ class DesktopTests(unittest.TestCase):
         table_menu = right_click("Value")["Edit table"].menu()
         next(a for a in table_menu.actions() if a.text() == "Row below").trigger()
         self.assertEqual(edit.textCursor().currentTable().rows(), 3)
+
+    def test_tree_menu_adds_pages_and_canvases(self):
+        from PyQt6.QtCore import QPoint
+        w = self.w
+        w.show()
+        self.app.processEvents()
+        offered = []
+
+        def right_click(position, choice):
+            def pick(menu, point):
+                offered.append([a.text() for a in menu.actions() if a.text()])
+                return next(a for a in menu.actions() if a.text() == choice)
+
+            with patch.object(wiki.QMenu, "exec", pick), \
+                    patch.object(wiki.QInputDialog, "getText", return_value=(choice, True)), \
+                    patch.object(wiki.board.CanvasDialog, "exec", return_value=0):
+                w.tree_menu(position)
+
+        empty = QPoint(20, w.tree.viewport().height() - 5)
+        for choice in ("New page", "New canvas"):
+            right_click(empty, choice)
+            self.assertEqual(offered[-1], ["New page", "New canvas"])
+            page = w.data["pages"][w.current]
+            self.assertEqual((page["title"], page["parent"]), (choice, ""))
+        for choice, parent in (("New child", self.root), ("New child canvas", self.root), ("New page", "")):
+            right_click(w.tree.visualItemRect(w.nodes[self.root]).center(), choice)
+            page = w.data["pages"][w.current]
+            self.assertEqual((page["title"], page["parent"]), (choice, parent))
+            self.assertIs(w.tree.currentItem(), w.nodes[w.current])
+        self.assertIn("Delete subtree", offered[-1])
+        self.assertIn("wiki-canvas", w.data["pages"][next(
+            k for k, p in w.data["pages"].items() if p["title"] == "New child canvas")]["body"])
 
     def test_tree_menu_respects_cancel_before_acting_on_another_page(self):
         w = self.w

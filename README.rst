@@ -18,20 +18,26 @@ Organize pages and tags
 
 Use Ctrl+N for a top-level page or Ctrl+Alt+N for a child of the current page. Expand a branch using its arrow. Ctrl+L focuses the tree; Enter opens a page.
 
+You can also right-click in the page list. Empty space offers New page and New canvas at the top level. A page offers those too, plus New child and New child canvas beneath it.
+
 Selected rows in Pages, Matches and other lists stay highlighted when you move focus elsewhere. The highlight follows the theme accent and the text keeps the theme's text colour.
 
 To rename a page, choose Edit, change the title and save. In the next field, separate tags with commas. For example, "science, exam" adds two tags. Capitalization does not create a new tag. Tags also drive the Related entries below a page: any other page sharing at least one tag is listed there, similar to a Wikipedia category list.
 
 Right-click a page and choose Move. Select a new parent or Root. Its children move with it. Links still work after a move or rename, but their displayed labels do not change automatically.
 
-Before using Delete subtree, make a backup. Confirming removes that page, all its descendants and their revisions. Files stay in the library. There is no page recycle bin.
+Delete subtree moves a page, its subpages and their revisions to the recycle bin. Files stay in the library. Choose Page > Recycle bin to restore them, delete them permanently or empty the bin.
+
+Deleted pages stay inside the wiki file, and so in backups and Drive uploads, until you delete them permanently. They count toward the 128 MiB limit. While the bin holds pages, older releases cannot open the wiki.
 
 Browse tags and the graph
 -------------------------
 
 The Tags tab beside Pages lists every tag with its number of pages. Expand a tag and click a page to open it. A slash nests tags: "science/physics" appears under "science".
 
-View > Graph view (Ctrl+G) draws every saved page. Solid lines are page links, dashed lines join parents and children, and Tags adds dotted lines to tag nodes. Drag to pan, scroll to zoom and click a page to open it. Clicking a tag shows it in the Tags tab. Wikis with more than 1,500 nodes are placed in a simple spiral instead of being arranged by their connections.
+View > Graph view (Ctrl+G) draws every saved page. Solid lines are page links, dashed lines join parents and children, and Tags adds dotted lines to tag nodes. Only this page's neighbours narrows it to the current page and what connects to it. Drag to pan, scroll to zoom and click a page to open it. Clicking a tag shows it in the Tags tab. Wikis with more than 1,500 nodes are placed in a simple spiral instead of being arranged by their connections.
+
+The list below a page also shows Mention entries: pages that name this page's title without linking to it. In View, rest the pointer on a page link to preview that page.
 
 Save and use autosave
 ---------------------
@@ -42,13 +48,15 @@ Wiki > Autosave starts off each time you open a wiki. When enabled, it saves loc
 
 Menu checkmarks show whether Autosave, Encryption and Library > Text indexing are on. Cancelling a settings change leaves the previous state in place.
 
-Autosave waits during modal dialogs and needs a nonblank title. A failed write turns it off. Unsaved work is not crash-recovered. If saving fails, keep the app open and see "Recover after a save failure".
+Autosave waits during modal dialogs and needs a nonblank title. A failed write turns it off. If saving fails, keep the app open and see "Recover after a save failure".
+
+Whether or not Autosave is on, unsaved edits are copied every few seconds to a draft file beside the wiki, named like the wiki with .draft added. If the app closes unexpectedly, open the wiki again and choose Yes to restore them; you can then review and save. The last few seconds of typing may be missing. Drafts of encrypted wikis are encrypted. Saving or discarding the edits removes the draft.
 
 Restore a revision
 ------------------
 
 1. Open the page and choose Page > Revisions (Ctrl+H).
-2. Choose an earlier version. Check its title, tags, parent and text.
+2. Choose an earlier version. Highlight changes compares it with the current page: red lines are only in the earlier version and green lines were added since. Clear the box to read the earlier version alone.
 3. Choose Restore as new revision. The version you replaced becomes a previous revision. If the former parent is unavailable, you can restore at Root.
 
 Wiki > History limit sets the number of previous versions kept per page. Zero keeps unlimited history and uses more space. Lowering the limit can permanently remove older revisions after confirmation.
@@ -65,13 +73,22 @@ Double-click a match or press Enter. For a file, choose Open extracted text if a
 Attach or import files
 ----------------------
 
-Use Library > Attach files (Ctrl+Shift+A) to copy files to the current page. You can also drop files onto the navigation area. Library > Add to library stores files without attaching them to a page.
+Use Library > Attach files (Ctrl+Shift+A) to copy files to the current page. You can also drop files onto the navigation area. Dropping PNG or JPEG files onto the editor also places them in the text. Library > Add to library stores files without attaching them to a page.
 
 Use Library > Browse files to attach a library file to another page or save an unchanged copy. The short ID distinguishes files with identical names. Only open copies you trust.
 
 For an editable page rather than an attachment, choose Library > Import Markdown and select a UTF-8 .md file.
 
 Each attachment can be up to 25 MiB. The entire wiki, including revisions and attachments, must fit within 128 MiB.
+
+Import an Obsidian vault
+------------------------
+
+Use Library > Import Obsidian vault and select the folder that holds your notes. Read the summary, including anything listed as not converted, then choose Import. Your vault is only read, never changed.
+
+Notes go under a new page named after the vault, and folders become parent pages. Links, embedded images, attachments, tags, footnotes, callouts and highlights are converted. Other note properties are kept in a Properties section.
+
+Canvases, plugins and Dataview queries do not work after import. Links to a heading open the whole page. Importing again adds a second copy; it does not update the first.
 
 Index document text
 -------------------

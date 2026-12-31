@@ -6,7 +6,7 @@ Choose Visual or Markdown
 
 Press Ctrl+E to edit. Visual opens first. Select Markdown to edit the source directly. Press F6 to read the draft without saving it.
 
-If Review visual conversion appears, open Show Details to compare the original and proposed text. Cancel to stay in Markdown. Switching views alone preserves the source, but editing in Visual can change spacing, nested lists, mixed styles or complex tables.
+If Review visual conversion appears, open Show Details to compare the original and proposed text. Cancel to stay in Markdown. Switching views alone preserves the source, but editing in Visual can change spacing, list indentation, mixed styles or complex tables.
 
 Undo (Ctrl+Z) and redo (Ctrl+Y) belong to each editing surface. Switching modes after edits can reset its undo history. Save a revision before major changes.
 
@@ -16,6 +16,8 @@ Format text and align images
 Select text and right-click > Format, or use the toolbar. In Visual, choose an installed font and a size from 6 to 144 pt. U toggles underline, A changes text colour, Mark highlights, and the two x buttons apply superscript or subscript.
 
 Highlighted buttons and menu checkmarks show active formatting at the cursor. Click an active style again to turn it off. Superscript and subscript replace each other. In Markdown, inline buttons insert markup rather than switching typing modes.
+
+The heading, list and Quote buttons work on whole lines in both editors: press once to apply and again to remove. They are greyed out in Visual inside table cells, infoboxes and code blocks, which cannot hold that formatting.
 
 To align text, click its paragraph and choose Align > Left, Center or Right. An image follows its paragraph. Put the image on its own line in a separate paragraph to center it independently.
 
@@ -56,10 +58,15 @@ Insert an infobox
 
 1. In Visual, choose Infobox (Ctrl+Shift+B) or right-click > Insert > Infobox.
 2. Choose Left or Right so the box floats beside the body text, which flows around it.
-3. Optionally choose an already-uploaded image, then enter facts as "Key: Value" lines, one per line, such as "Capital: Paris".
-4. Choose OK. The box, with its image and facts, is inserted at the cursor as a bordered table-like box.
+3. Optionally choose an already-uploaded image and type a sentence to appear below it, across the whole box.
+4. Optionally enter facts as "Key: Value" lines, one per line, such as "Capital: Paris". A line without a colon is another full-width sentence.
+5. Choose OK. The bordered box is inserted at the cursor.
 
-An infobox needs at least an image or one fact; an empty one is not inserted. Facts accept Markdown such as bold or links; edit them like any table cell in Visual. Images shrink to fit the box. An infobox always has two columns. Deleting the whole box works like deleting a table: click inside it and use Edit table > Delete table.
+To change a box, switch to Visual, click inside it and choose Infobox (Ctrl+Shift+B) again, or right-click > Edit infobox. The same window opens with the current side, image, sentence and facts. Make your changes and choose OK. Ctrl+Z undoes the whole change. Formatting inside the box appears there as Markdown codes; leave them in place to keep it. You can also type straight into the cells in Visual.
+
+To remove the whole box, click inside it and use Edit table > Delete table. If a sentence you add in Markdown contains a colon followed by a space, start the line with ": " so it is not split into a key and value.
+
+An infobox needs at least an image, sentence or fact; an empty one is not inserted. Facts accept Markdown such as bold or links. Images shrink to fit the box. An infobox always has two columns.
 
 Add references
 --------------
@@ -83,17 +90,36 @@ Jumping from the table of contents or a reference marker unfolds any folded sect
 Draw on a canvas
 ----------------
 
-Choose Page > New canvas for a new drawing page, or Page > Canvas (Ctrl+Shift+D) to add a drawing to the current page. A page holds one canvas. View shows it as a picture with an Edit canvas button above it; click the picture to zoom in.
+Choose Page > New canvas for a new drawing page, or Page > Canvas (Ctrl+Shift+D) to add a drawing to the current page. A page holds one canvas. View shows it as a picture with an Edit canvas button above it. Click the picture to zoom in, or click a page card to open that page.
 
-1. Choose Pen, Arrow, Rectangle or Ellipse and drag on the board. Choose Card and click to place a text note.
-2. Choose Select / move to drag items or select several by dragging around them. Double-click a card to change its text.
-3. Colour changes the selected items and new ones. Delete removes the selection. Ctrl+Z and Ctrl+Y undo and redo.
-4. Drag with Pan to move around. Hold Ctrl and scroll to zoom, or choose Fit.
-5. Choose Apply to page, then press Ctrl+S. Cancel asks before discarding changes.
+* Cards: double-click empty space, type, then press Ctrl+Enter or click elsewhere. Double-click a card or shape to write in it. Esc cancels.
+* Arrows: choose Arrow (A) and drag from one card or shape to another. Connected arrows follow when you move either end. An arrow can also start or end on empty space.
+* Page cards: choose the link button to add a card that points to another page. Right-click it and choose Open page. Page cards count as backlinks and appear in the graph.
+* Move and size: drag items, or drag around several to select them. Drag the round handle to resize a card or shape. Items snap to a grid; hold Alt to place them freely. Arrow keys nudge the selection, with Shift for bigger steps.
+* Colours and copies: pick a colour swatch for the selection and new items. Ctrl+D duplicates, Del deletes, Ctrl+Z and Ctrl+Y undo and redo. Right-click to bring items to the front or send them back.
+* Moving around: scroll to move, hold Ctrl and scroll to zoom, or drag with the middle button, the Pan tool or Space. Fit shows everything.
 
-The drawing is part of the page, so revisions, backups and Drive sync include it, and search finds card text. Each saved revision keeps a full copy. Arrows do not stay attached to cards when you move them.
+Choose Apply to page, then press Ctrl+S. Cancel asks before discarding changes. The drawing follows your colour scheme.
+
+The drawing is part of the page, so revisions, backups and Drive sync include it, and search finds card and shape text. Each saved revision keeps a full copy.
 
 In Visual the canvas is a picture; deleting it deletes the drawing (Ctrl+Z restores it). Keep it in its own paragraph, outside lists and tables. In Markdown it is a wiki-canvas code block; leave that block unchanged.
+
+Link and add pictures as you type
+---------------------------------
+
+In Visual or Markdown, type [[ and part of a page title. Choose a suggestion with the arrow keys and press Enter or Tab, or click it. Press Esc to keep the brackets as text.
+
+Paste a screenshot or a copied image file with Ctrl+V, or drop PNG and JPEG files onto the editor. The picture is stored in the wiki, attached to the page and placed at the cursor. Storing it saves the file at once; the page text is saved when you press Ctrl+S.
+
+Templates, daily notes and PDF
+------------------------------
+
+Add the tag "template" to any page to reuse it, then choose Page > New from template. In the template, {{title}} becomes the new title and {{date}} today's date.
+
+Page > Today's note (Ctrl+Alt+T) opens a page named after today's date beneath Journal, creating it if needed. To give new notes a standard layout, make a template page titled "Daily note".
+
+Page > Export page as PDF writes the current text, including unsaved edits, to a new A4 file. Folded sections are included. The PDF is not encrypted.
 
 Find and replace on one page
 ----------------------------
@@ -113,6 +139,7 @@ Keyboard shortcuts
 * Ctrl+1, Ctrl+2, Ctrl+3: headings. Repeat to remove a heading.
 * Ctrl+Shift+8: bullets. Ctrl+Shift+7: numbering. Ctrl+Shift+Q: quote.
 * Ctrl+K: page link. Ctrl+Shift+I: image. Ctrl+Shift+T: table. Ctrl+Shift+B: infobox. Ctrl+Shift+R: reference.
-* Ctrl+Shift+D: canvas. Ctrl+G: graph view.
+* Ctrl+Shift+D: canvas. Ctrl+G: graph view. Ctrl+Alt+T: today's note.
+* [[ while editing: link a page.
 * Ctrl+M: math, Greek, arrow and writing symbols.
 * Ctrl+F in the wiki: search saved pages. Ctrl+Shift+J: AI chat.

@@ -291,6 +291,24 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(table.cellAt(2, 0).firstCursorPosition().block().text(), "Time: zone")
         self.assertEqual(table.cellAt(3, 1).firstCursorPosition().block().text(), "Hi")
 
+    def test_infobox_sentence_spans_the_box_below_the_image(self):
+        sentence = "Note: opened at 5:00, see https://example.org."
+        source = infobox_markdown("Right", ("a.png", ID), [(sentence,), ("Capital", "Paris")])
+        source += "\n\nBody."
+        self.w.load(source, {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.dialog.assert_not_called()
+        doc = self.w.visual.document()
+        table = doc.find("Capital").currentTable()
+        cell = table.cellAt(1, 0)
+        self.assertEqual(cell.columnSpan(), 2)
+        self.assertEqual(cell.firstCursorPosition().block().text(), sentence)
+        self.assertLess(cell.firstCursorPosition().block().begin().fragment().charFormat().fontWeight(), 700)
+        self.assertEqual(table.cellAt(2, 1).firstCursorPosition().block().text(), "Paris")
+        self.assertEqual(_markdown(doc), source)
+        plain = _markdown(_parse(infobox_markdown("Left", None, [("Only a sentence.",)])))
+        self.assertIn("\nOnly a sentence.\n", plain)
+
     def test_references_are_numbered_listed_and_clickable(self):
         viewer = Viewer()
         self.addCleanup(viewer.close)
@@ -450,6 +468,81 @@ class EditorTests(unittest.TestCase):
                     baseline = text
                 self.assertAlmostEqual(text, baseline * factor, delta=3)
         self.assertEqual(self.w.source(), source)
+
+    def test_line_toggles_switch_on_and_off_without_stacking(self):
+        start = QTextCursor.MoveOperation.Start
+        end = QTextCursor.MoveOperation.End
+        keep = QTextCursor.MoveMode.KeepAnchor
+        self.dialog.return_value = QMessageBox.StandardButton.Ok
+        for source, action, expected in (
+                ("one\n\ntwo", "Heading 2", "## one\n\n## two"),
+                ("- item", "Heading", "- # item"),
+                ("> quoted", "Heading", "> # quoted"),
+                ("line", "Bullets", "- line"),
+                ("line", "Numbered", "1. line"),
+                ("line", "Quote", "> line")):
+            for mode in (Editor.MARKDOWN, Editor.VISUAL):
+                if mode == Editor.VISUAL and source.startswith(("-", ">")):
+                    continue
+                with self.subTest(source=source, action=action, mode=mode):
+                    self.w.load(source, {})
+                    self.w.tabs.setCurrentIndex(mode)
+                    edit = self.w.stack.currentWidget()
+                    for text in (expected, source):
+                        edit.moveCursor(start)
+                        cursor = edit.textCursor()
+                        cursor.movePosition(end, keep)
+                        edit.setTextCursor(cursor)
+                        self.w._action(action)
+                        self.assertEqual(self.w.source(), text)
+
+    def test_nested_lists_tasks_and_rules_survive_visual_saves(self):
+        source = ("- Day one\n    - Louvre\n        - Wing\n- Day two\n\n1. Pack\n    1. Bag\n2. Book\n\n"
+                  "- [ ] passport\n- [x] tickets\n\n---\n\nEnd.")
+        once = _markdown(_parse(source))
+        self.assertEqual(once, _markdown(_parse(once)))
+        for expected in ("- Day one\n    - Louvre\n        - Wing\n- Day two", "    1. Bag\n2. Book",
+                         "- [ ] passport\n- [x] tickets", "\n\n---\n\nEnd."):
+            self.assertIn(expected, once)
+
+    def test_visual_heading_styles_the_whole_paragraph_and_new_text(self):
+        self.w.load("some plain words", {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = self.w.visual
+        visual.setTextCursor(visual.document().find("plain"))
+        self.w._action("Heading")
+        runs = visual.document().begin().begin().fragment()
+        self.assertEqual((runs.length(), runs.charFormat().fontWeight()), (len("some plain words"), 700))
+        self.w.load("", {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        self.w._action("Heading")
+        visual.insertPlainText("Title")
+        self.assertEqual(visual.textCursor().charFormat().fontWeight(), 700)
+        self.assertEqual(self.w.source(), "# Title")
+
+    def test_line_toggles_are_unavailable_in_table_cells(self):
+        self.dialog.return_value = QMessageBox.StandardButton.Ok
+        self.w.load("Text\n\n| A |\n| --- |\n| cell |", {})
+        self.w.tabs.setCurrentIndex(Editor.VISUAL)
+        visual = self.w.visual
+        visual.setTextCursor(visual.document().find("cell"))
+        for name in ("Heading", "Bullets", "Quote"):
+            self.assertFalse(self.w.format_actions[name].isEnabled())
+        visual.setTextCursor(visual.document().find("Text"))
+        self.assertTrue(self.w.format_actions["Heading"].isEnabled())
+
+    def test_quick_clicks_fold_and_unfold_without_selecting(self):
+        viewer = Viewer()
+        self.addCleanup(viewer.close)
+        viewer.resize(400, 300)
+        viewer.render("# Overview\n\nIntro.", self.w.images)
+        viewer.show()
+        self.app.processEvents()
+        heading = viewer.document().begin()
+        centre = viewer.cursorRect(QTextCursor(heading)).center()
+        QTest.mouseDClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=centre)  # includes the first click
+        self.assertEqual(heading.userState(), -1)
+        self.assertFalse(viewer.textCursor().hasSelection())
 
     def test_heading_fold_click_hides_nested_section_and_reveal_restores_it(self):
         viewer = Viewer()

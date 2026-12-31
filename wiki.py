@@ -1,18 +1,21 @@
 """Desktop entry point."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from datetime import date, datetime
+import difflib
 from functools import partial
+import html
 from pathlib import Path
 import re
 import sys
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QBuffer, QIODevice, Qt, QTimer
 from PyQt6.QtGui import QAction, QTextCursor
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
-    QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QTabWidget, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import appearance
@@ -20,8 +23,9 @@ import board
 import canvas
 import documents
 import drive
-from editor import Editor, Viewer, infobox_markdown
+from editor import Editor, Viewer, export_pdf, infobox_markdown, plain_text, split_fact
 import graph
+import obsidian
 import services
 import vault
 
@@ -29,13 +33,19 @@ ROLE = Qt.ItemDataRole.UserRole
 B = QMessageBox.StandardButton
 WIKI = "Wiki (*.wiki)"
 BACKUP = "Portable backup (*.zip)"
+PDF = "PDF document (*.pdf)"
+SUFFIXES = {WIKI: ".wiki", BACKUP: ".zip", PDF: ".pdf"}
 LINK = vault.LINK
 
 
+def fill_template(body, title):
+    return body.replace("{{title}}", title).replace("{{date}}", date.today().isoformat())
+
+
 class _InfoboxDialog(QDialog):
-    def __init__(self, parent, images):
+    def __init__(self, parent, images, box=None):
         super().__init__(parent)
-        self.setWindowTitle("Insert infobox")
+        self.setWindowTitle("Edit infobox" if box else "Insert infobox")
         self.resize(420, 360)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Float beside the body text:"))
@@ -48,7 +58,10 @@ class _InfoboxDialog(QDialog):
         for key, name in images.items():
             self.image.addItem(name, key)
         layout.addWidget(self.image)
-        layout.addWidget(QLabel("Facts, one \"Key: Value\" pair per line:"))
+        layout.addWidget(QLabel("Sentence below the image (optional):"))
+        self.sentence = QLineEdit()
+        layout.addWidget(self.sentence)
+        layout.addWidget(QLabel("Facts (optional), one \"Key: Value\" pair per line:"))
         self.facts = QPlainTextEdit()
         self.facts.setPlaceholderText("Capital: Paris\nPopulation: 2.1M")
         layout.addWidget(self.facts)
@@ -56,6 +69,20 @@ class _InfoboxDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        if box:
+            side, image, sentence, facts = box
+            self.side.setCurrentText(side)
+            if image:
+                if image[1] not in images:
+                    self.image.addItem(image[0], image[1])  # Keep a picture that is missing from the library.
+                self.image.setCurrentIndex(self.image.findData(image[1]))
+            self.sentence.setText(sentence)
+            self.sentence.setCursorPosition(0)
+            self.facts.setPlainText(facts)
+
+    def values(self):
+        return (self.side.currentText(), self.image.currentData(), self.sentence.text(),
+                self.facts.toPlainText())
 
 
 def message(parent, text, buttons=B.Ok):
@@ -72,8 +99,8 @@ def target(parent, title, pattern, suggested=""):
     name = QFileDialog.getSaveFileName(parent, title, suggested, pattern)[0]
     if name:
         path = Path(name)
-        if not path.suffix and pattern in (WIKI, BACKUP):
-            path = path.with_suffix(".wiki" if pattern == WIKI else ".zip")
+        if not path.suffix and pattern in SUFFIXES:
+            path = path.with_suffix(SUFFIXES[pattern])
         if path.exists():
             message(parent, "Choose a new filename. Existing files are not overwritten.")
         else:
@@ -115,6 +142,18 @@ def run(parent, title, task):
         except (OSError, ValueError, OverflowError, RuntimeError) as exc:
             message(parent, f"{title} failed: {exc}")
             return None
+
+
+def diff_html(old, new, dark):
+    """Line-by-line comparison; removed lines are red and added lines green."""
+    colours = {"- ": "#5a2a30" if dark else "#fddede", "+ ": "#1f4a31" if dark else "#d9f4e2"}
+    rows = []
+    for line in difflib.ndiff(old.splitlines(), new.splitlines()):
+        mark, text = line[:2], html.escape(line[2:]) or "&nbsp;"
+        if mark != "? ":
+            fill = f" background-color:{colours[mark]};" if mark in colours else ""
+            rows.append(f'<p style="margin:0; white-space:pre-wrap;{fill}">{text}</p>')
+    return "".join(rows)
 
 
 class UserGuide(QDialog):
@@ -225,6 +264,10 @@ class Wiki(QMainWindow):
         self.autosave_timer.setSingleShot(True)
         self.autosave_timer.setInterval(10000)
         self.autosave_timer.timeout.connect(self.autosave)
+        self.draft_timer = QTimer(self)
+        self.draft_timer.setSingleShot(True)
+        self.draft_timer.setInterval(3000)
+        self.draft_timer.timeout.connect(self.save_draft)
         self.setup_actions()
         self.welcome = QWidget()
         home = QVBoxLayout(self.welcome)
@@ -323,6 +366,8 @@ class Wiki(QMainWindow):
             surface.extendMenu.connect(self.page_menu)
             surface.zoomRequested.connect(self.zoom)
         self.viewer.follow.connect(self.navigate)
+        self.viewer.preview = self.page_preview
+        self.editor.imagesPasted.connect(self.insert_images)
         self.toc = QTreeWidget()
         self.toc.setObjectName("tableOfContents")
         self.toc.setHeaderHidden(True)
@@ -340,7 +385,7 @@ class Wiki(QMainWindow):
         self.related = QListWidget()
         self.related.setMaximumHeight(100)
         self.related.itemActivated.connect(self.result_open)
-        page.addWidget(QLabel("Backlinks, broken links, attachments and related pages"))
+        page.addWidget(QLabel("Backlinks, broken links, attachments, related pages and mentions"))
         page.addWidget(self.related)
         self.split.addWidget(self.panel)
         self.split.setSizes([285, 875])
@@ -368,12 +413,17 @@ class Wiki(QMainWindow):
             "&Page": [
                 ("New page", self.add, "Ctrl+N"),
                 ("New child", partial(self.add, True), "Ctrl+Alt+N"),
+                ("New from template", self.new_from_template, ""),
+                ("Today's note", self.daily_note, "Ctrl+Alt+T"),
                 ("New canvas", self.new_canvas, ""),
+                ("New child canvas", partial(self.new_canvas, True), ""),
                 ("Canvas", self.edit_canvas, "Ctrl+Shift+D"),
                 ("Save", self.save, "Ctrl+S"),
                 ("Move", self.move, ""),
                 ("Revisions", self.history, "Ctrl+H"),
                 ("Delete subtree", self.delete, ""),
+                ("Recycle bin", self.recycle_bin, ""),
+                ("Export page as PDF", self.export_pdf, ""),
                 ("Find", lambda: self.query.setFocus(), "Ctrl+F"),
                 ("Focus tree", lambda: self.tree.setFocus(), "Ctrl+L"),
             ],
@@ -382,6 +432,7 @@ class Wiki(QMainWindow):
                 ("Add to library", partial(self.upload, False), ""),
                 ("Browse files", self.library, ""),
                 ("Import Markdown", self.import_md, ""),
+                ("Import Obsidian vault", self.import_obsidian, ""),
                 ("Text indexing", self.indexing, ""),
                 ("Rebuild search", self.rebuild, ""),
                 ("Research", self.research, ""),
@@ -446,6 +497,7 @@ class Wiki(QMainWindow):
             return
         focus = QApplication.focusWidget()
         if self.commit(self.edited()):
+            self.drop_draft()
             self.dirty = False
             self.tree.setCurrentItem(self.nodes[self.current])
             self.status()
@@ -468,7 +520,56 @@ class Wiki(QMainWindow):
         self.dirty = True
         if self.actions_by_name["Autosave"].isChecked():
             self.autosave_timer.start()
+        # Not restarted on each keystroke, so continuous typing is still captured.
+        if not self.draft_timer.isActive():
+            self.draft_timer.start()
         self.status()
+
+    def save_draft(self):
+        if not (self.path and self.current and self.dirty):
+            return
+        draft = dict(wiki=self.data["id"], page=self.current, title=self.title.text(), tags=self.tags.text(),
+                     body=self.editor.source())
+        try:
+            vault.write_draft(self.path, draft, self.password)
+        except OSError:
+            self.statusBar().showMessage("Could not write the recovery draft. Save soon.")
+
+    def drop_draft(self):
+        self.draft_timer.stop()
+        if self.path:
+            try:
+                vault.draft_path(self.path).unlink(missing_ok=True)
+            except OSError:
+                self.statusBar().showMessage("Could not remove the old recovery draft.")
+
+    def offer_draft(self):
+        """Restore edits left behind when the app closed unexpectedly."""
+        try:
+            draft = vault.read_draft(self.path, self.password)
+        except (OSError, ValueError) as exc:
+            message(self, f"{exc}\nIt was left at {vault.draft_path(self.path)}")
+            return
+        if not draft or draft["wiki"] != self.data["id"]:
+            return
+        page = self.data["pages"].get(draft["page"])
+        saved = page and (page["title"], ", ".join(page["tags"]), page["body"])
+        if saved == (draft["title"], draft["tags"], draft["body"]) or message(
+                self, f"Unsaved edits to “{draft['title']}” were found. Restore them?",
+                B.Yes | B.Discard) == B.Discard:
+            self.drop_draft()
+            return
+        if page:
+            self.show_page(draft["page"])
+        else:
+            self.add_page(draft["title"].strip() or "Recovered page", "", "")
+        self.title.setText(draft["title"])
+        self.tags.setText(draft["tags"])
+        self.editor.load(draft["body"], self.editor.images.data)
+        self.first_edit = False  # Stay in Markdown; no conversion prompt for recovered text.
+        self.set_editing(True)
+        self.modified()
+        self.save_draft()
 
     def leave(self):
         if not self.dirty:
@@ -509,6 +610,7 @@ class Wiki(QMainWindow):
         self.refresh()
         self.show_page(next(iter(data["pages"]), ""))
         self.rebuild()
+        self.offer_draft()
         try:
             conflicts = [p.name for p in path.parent.iterdir()
                          if p != path and p.stem.startswith(path.stem) and p.suffix == path.suffix]
@@ -679,12 +781,12 @@ class Wiki(QMainWindow):
             node.setExpanded(True)
             self.tag_tree.setCurrentItem(node)
 
-    def new_canvas(self):
+    def new_canvas(self, child=False):
         if self.leave():
             title, ok = QInputDialog.getText(self, "New canvas", "Title")
             if ok:
                 previous = self.current
-                self.add_page(title, canvas.dumps([]), "")
+                self.add_page(title, canvas.dumps([]), previous if child else "")
                 if self.current != previous:
                     self.edit_canvas()
 
@@ -697,14 +799,19 @@ class Wiki(QMainWindow):
         except ValueError:
             message(self, "This page's canvas block is damaged. Fix it in Markdown or restore a revision.")
             return
-        dialog = board.CanvasDialog(self, records)
-        if dialog.exec() and dialog.records() != dialog.original:
+        titles = {k: p["title"] for k, p in self.data["pages"].items() if k != self.current}
+        dialog = board.CanvasDialog(self, records, self.title.text(), titles)
+        accepted = dialog.exec()
+        if accepted and dialog.records() != dialog.original:
             self.editor.replace_source(canvas.put(source, dialog.records()))
             self.canvas_button.show()
             if self.view_button.isChecked():
                 self.set_editing(False)
             self.statusBar().showMessage("Drawing applied to the page. Press Ctrl+S to save it.")
+        target = dialog.open_page if accepted else ""
         dialog.deleteLater()
+        if target:
+            self.navigate(target)
 
     def zoom(self, delta):
         self.zoom_steps = min(20, max(-3, self.zoom_steps + delta)) if delta else 0
@@ -765,13 +872,15 @@ class Wiki(QMainWindow):
 
     def show_page(self, key):
         self.autosave_timer.stop()
+        if self.dirty:
+            self.drop_draft()  # The edits are being saved or discarded.
         self.first_edit = True
         pages = self.data["pages"]
         self.current = key
         self.panel.setEnabled(bool(key))
         for name, action in self.actions_by_name.items():
-            if name in ("Save", "New child", "Canvas", "Move", "Delete subtree", "Revisions", "Attach files",
-                        "AI chat"):
+            if name in ("Save", "New child", "New child canvas", "Canvas", "Move", "Delete subtree", "Revisions",
+                        "Attach files", "AI chat", "Export page as PDF"):
                 action.setEnabled(bool(key))
             elif name not in ("Create wiki", "Open wiki", "Import backup", "Appearance", "User guide"):
                 action.setEnabled(bool(self.path))
@@ -780,6 +889,7 @@ class Wiki(QMainWindow):
         self.tags.setText(", ".join(page["tags"]))
         images = {k: f["blob"] for k, f in self.data["files"].items()
                   if Path(f["name"]).suffix.lower() in vault.IMAGES}
+        self.editor.set_pages({k: p["title"] for k, p in pages.items() if k != key})
         self.editor.load(page["body"], images)
         self.set_editing(False)
         self.related.clear()
@@ -799,6 +909,14 @@ class Wiki(QMainWindow):
                     if k != key and shared.intersection(p["tags"]):
                         common = ", ".join(sorted(shared.intersection(p["tags"])))
                         self.result(self.related, "Related", k, p["title"], f"Shares tag(s): {common}")
+            title = page["title"]
+            if len(title) >= 3:
+                mention = re.compile(rf"(?<!\w){re.escape(title)}(?!\w)", re.IGNORECASE)
+                for k, p in pages.items():
+                    # Only parse pages whose source could contain the title.
+                    if (k != key and key not in LINK.findall(p["body"]) and mention.search(p["body"])
+                            and mention.search(plain_text(p["body"]))):
+                        self.result(self.related, "Mention", k, p["title"], "Names this page without linking it")
         self.dirty = False
         self.status()
 
@@ -812,20 +930,24 @@ class Wiki(QMainWindow):
 
     def tree_menu(self, pos):
         item = self.tree.itemAt(pos)
-        if not item:
-            return
-        key = item.data(0, ROLE)
+        key = item.data(0, ROLE) if item else ""
         menu = QMenu(self.tree)
-        for name in ("New child", "Move", "Revisions", "Delete subtree"):
-            if name == "Delete subtree":
-                menu.addSeparator()
+        for name in ("New page", "New canvas"):
             menu.addAction(name)
+        if item:
+            for name in ("New child", "New child canvas", None, "Move", "Revisions", None, "Delete subtree"):
+                if name:
+                    menu.addAction(name)
+                else:
+                    menu.addSeparator()
         choice = menu.exec(self.tree.viewport().mapToGlobal(pos))
         if choice:
-            self.navigate(key)
-            if self.current == key:
-                self.actions_by_name[choice.text()].trigger()
-        elif self.current:
+            name = choice.text()
+            if name not in ("New page", "New canvas"):  # The rest act on the clicked page.
+                self.navigate(key)
+            if name in ("New page", "New canvas") or self.current == key:
+                self.actions_by_name[name].trigger()
+        if self.current:
             self.tree.setCurrentItem(self.nodes[self.current])
         menu.deleteLater()
 
@@ -857,9 +979,9 @@ class Wiki(QMainWindow):
             if ok:
                 self.add_page(title, "", self.current if child else "")
 
-    def add_page(self, title, body, parent):
+    def add_page(self, title, body, parent, tags=()):
         data, key = deepcopy(self.data), vault.uid()
-        vault.update(data, key, vault.revision(title, body, parent))
+        vault.update(data, key, vault.revision(title, body, parent, tags))
         if self.commit(data):
             self.show_page(key)
 
@@ -882,31 +1004,94 @@ class Wiki(QMainWindow):
             return
         data = deepcopy(self.data)
         keys = vault.subtree(data["pages"], self.current)
-        if message(self, f"Delete this entire subtree ({len(keys)} pages) including revisions? "
-                   "Files remain in the library.", B.Yes | B.Cancel) == B.Yes:
-            for key in keys:
-                del data["pages"][key]
-            for file in data["files"].values():
-                file["pages"] = [k for k in file["pages"] if k not in keys]
+        if message(self, f"Move this page and its subpages ({len(keys)} in total) to the recycle bin?",
+                   B.Yes | B.Cancel) == B.Yes:
+            vault.trash_pages(data, self.current)
             if self.commit(data):
                 self.show_page(next(iter(data["pages"]), ""))
+
+    def recycle_bin(self):
+        if not self.leave():
+            return
+        trash = self.data.get("trash", {})
+        if not trash:
+            message(self, "The recycle bin is empty.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Recycle bin")
+        dialog.resize(560, 380)
+        layout = QVBoxLayout(dialog)
+        listing = QListWidget()
+        for key, entry in sorted(trash.items(), key=lambda item: item[1]["deleted"], reverse=True):
+            extra = len(entry["pages"]) - 1
+            subpages = f" (+{extra} subpages)" if extra else ""
+            title = entry["pages"][entry["root"]]["title"]
+            when = entry["deleted"].replace("T", " ")[:16]
+            QListWidgetItem(f"{title}{subpages}  —  deleted {when} UTC", listing).setData(ROLE, key)
+        listing.setCurrentRow(0)
+        layout.addWidget(listing)
+        row = QHBoxLayout()
+        for code, label in enumerate(("Restore", "Delete permanently", "Empty bin"), 1):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, value=code: dialog.done(value))
+            row.addWidget(button)
+        row.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.reject)
+        row.addWidget(close)
+        layout.addLayout(row)
+        action = dialog.exec()
+        key = listing.currentItem().data(ROLE)
+        dialog.deleteLater()
+        if not action:
+            return
+        data = deepcopy(self.data)
+        root = self.current
+        if action == 1:
+            root = vault.restore_pages(data, key)
+        else:
+            question = ("Permanently delete these pages and their history?" if action == 2 else
+                        "Permanently delete everything in the recycle bin?")
+            if message(self, question, B.Yes | B.Cancel) != B.Yes:
+                return
+            if action == 2:
+                del data["trash"][key]
+            if action == 3 or not data["trash"]:
+                del data["trash"]
+        if self.commit(data):
+            self.show_page(root)
 
     def history(self):
         if not self.leave():
             return
         data = deepcopy(self.data)
-        history = data["pages"][self.current]["history"]
+        current = data["pages"][self.current]
+        history = current["history"]
         i = choose(self, "Revisions", {i: f"{r['saved']}  {r['title']}" for i, r in enumerate(history)})
         if i is None:
             return
         rev = history[i]
         dialog = QDialog(self)
-        dialog.resize(680, 500)
+        dialog.resize(760, 560)
         dialog.setWindowTitle("Inspect revision")
         layout = QVBoxLayout(dialog)
-        preview = QPlainTextEdit()
+        compare = QCheckBox("Highlight changes (red: only in this revision, green: added since)")
+        preview = QTextEdit()
         preview.setReadOnly(True)
-        preview.setPlainText(f"{rev['title']}\nTags: {', '.join(rev['tags'])}\nParent: {rev['parent']}\n\n{rev['body']}")
+
+        def describe(revision):
+            return f"{revision['title']}\nTags: {', '.join(revision['tags'])}\n\n{revision['body']}"
+
+        def show(highlight):
+            if highlight:
+                preview.setHtml(diff_html(describe(rev), describe(current),
+                                          preview.palette().base().color().lightness() < 128))
+            else:
+                preview.setPlainText(describe(rev))
+
+        compare.toggled.connect(show)
+        compare.setChecked(True)
+        layout.addWidget(compare)
         layout.addWidget(preview)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         buttons.addButton("Restore as new revision", QDialogButtonBox.ButtonRole.AcceptRole)
@@ -957,19 +1142,29 @@ class Wiki(QMainWindow):
     def infobox(self):
         images = {k: f["name"] for k, f in self.data["files"].items()
                   if Path(f["name"]).suffix.lower() in vault.IMAGES}
-        dialog = _InfoboxDialog(self, images)
-        if not dialog.exec():
-            dialog.deleteLater()
-            return
-        side, key = dialog.side.currentText(), dialog.image.currentData()
-        image = (images[key], key) if key else None
-        facts = [(key.strip(), value.strip()) for key, _, value in
-                 (line.partition(":") for line in dialog.facts.toPlainText().splitlines()) if key.strip()]
+        box = self.editor.read_infobox()  # None inserts a new box.
+        dialog = _InfoboxDialog(self, images, box)
+        initial = dialog.values()
+        accepted = dialog.exec()
+        side, key, sentence, facts = values = dialog.values()
+        alt = dialog.image.currentText()
         dialog.deleteLater()
-        if not image and not facts:
-            message(self, "Choose an image or enter at least one fact.")
+        if not accepted or box and values == initial:
             return
-        self.editor.insert("\n\n" + infobox_markdown(side, image, facts) + "\n\n")
+        if box and box[1] and box[1][1] == key:
+            alt = box[1][0]
+        image = (alt, key) if key else None
+        rows = [(sentence.strip(),), *map(split_fact, facts.splitlines())]
+        rows = [row for row in rows if any(row)]
+        if not image and not rows:
+            message(self, "Choose an image, or enter a sentence or fact."
+                    + (" To remove the box, use Edit table > Delete table." if box else ""))
+            return
+        markdown = infobox_markdown(side, image, rows)
+        if box:
+            self.editor.replace_infobox(markdown)
+        else:
+            self.editor.insert(f"\n\n{markdown}\n\n", confirm=False)  # Generated here, nothing to review.
 
     def clear_search(self):
         self.scope.setCurrentIndex(0)
@@ -985,7 +1180,7 @@ class Wiki(QMainWindow):
     def result_open(self, item):
         if item.data(ROLE):
             kind, key = item.data(ROLE)
-            if kind in ("Page", "Related"):
+            if kind in ("Page", "Related", "Mention"):
                 self.navigate(key)
             else:
                 self.library(key)
@@ -1018,6 +1213,37 @@ class Wiki(QMainWindow):
             if self.commit(dict(self.data, index=not self.data["index"])):
                 self.rebuild()
 
+    def import_obsidian(self):
+        if not self.leave():
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Choose your Obsidian vault folder")
+        if not folder:
+            return
+        data = deepcopy(self.data)
+        result = run(self, "Reading Obsidian vault", lambda: obsidian.import_vault(folder, data))
+        if not result:
+            return
+        root, summary = result
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Import Obsidian vault")
+        dialog.resize(620, 460)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Nothing has been added yet. Your Obsidian folder will not be changed."))
+        report = QPlainTextEdit()
+        report.setReadOnly(True)
+        report.setPlainText(summary)
+        layout.addWidget(report)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton("Import", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if accepted and self.commit(data):
+            self.show_page(root)
+            self.rebuild()
+
     def import_md(self):
         if self.leave():
             name = QFileDialog.getOpenFileName(self, "Import Markdown", "", "Markdown (*.md)")[0]
@@ -1036,7 +1262,112 @@ class Wiki(QMainWindow):
         if names and self.path:
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
-            self.upload(bool(self.current), names)
+            over = self.childAt(event.position().toPoint())
+            if (self.editor.isVisible() and over and self.editor.isAncestorOf(over)
+                    and all(Path(name).suffix.lower() in vault.IMAGES for name in names)):
+                self.insert_images(names)
+            else:
+                self.upload(bool(self.current), names)
+
+    def insert_images(self, pictures):
+        """Store pasted or dropped pictures and place them at the cursor, keeping the unsaved draft."""
+        if not self.current:
+            return
+
+        def collect():
+            data = deepcopy(self.data)
+            total = sum(len(f["blob"]) for f in data["files"].values())
+            added = []
+            for number, picture in enumerate(pictures, 1):
+                if isinstance(picture, str):
+                    name, raw = Path(picture).name, vault.read(Path(picture), vault.FILE_MAX)
+                else:
+                    buffer = QBuffer()
+                    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+                    vault.require(picture.save(buffer, "PNG"), "The copied picture could not be read.")
+                    name, raw = f"pasted-{datetime.now():%Y%m%d-%H%M%S}-{number}.png", bytes(buffer.data())
+                total += len(raw)
+                vault.require(vault.valid_name(name) and len(raw) <= vault.FILE_MAX and total < vault.MAX,
+                              "Picture too large, or the wiki is full.")
+                key = vault.uid()
+                data["files"][key] = dict(name=name, blob=raw, pages=[self.current])
+                added.append(key)
+            return data, added
+
+        result = run(self, "Adding pictures", collect)
+        if not result:
+            return
+        data, added = result
+        if self.commit(data):
+            self.tree.setCurrentItem(self.nodes[self.current])
+            for key in added:
+                self.editor.images.data[key] = self.data["files"][key]["blob"]
+            self.editor.insert("\n\n".join(
+                f"![{escape_label(self.data['files'][key]['name'])}](asset:{key})" for key in added), confirm=False)
+
+    def new_from_template(self):
+        if not self.leave():
+            return
+        pages = self.data["pages"]
+        templates = {k: p["title"] for k, p in pages.items() if "template" in p["tags"]}
+        if not templates:
+            message(self, "Tag a page “template” to use it as a template.")
+            return
+        key = choose(self, "Template", templates)
+        if key:
+            title, ok = QInputDialog.getText(self, "New page from template", "Title")
+            if ok:
+                self.add_page(title, fill_template(pages[key]["body"], title), "",
+                              [t for t in pages[key]["tags"] if t != "template"])
+
+    def daily_note(self):
+        """Open today's note beneath Journal, creating it if needed."""
+        if not self.leave():
+            return
+        today = date.today().isoformat()
+        pages = self.data["pages"]
+        journal = next((k for k, p in pages.items() if not p["parent"] and p["title"] == "Journal"), None)
+        existing = next((k for k, p in pages.items() if p["title"] == today and p["parent"] == journal), None)
+        if journal and existing:
+            self.navigate(existing)
+            return
+        data, key = deepcopy(self.data), vault.uid()
+        if not journal:
+            journal = vault.uid()
+            vault.update(data, journal, vault.revision("Journal"))
+        template = next((p for p in pages.values()
+                         if p["title"].casefold() == "daily note" and "template" in p["tags"]), None)
+        body = fill_template(template["body"], today) if template else ""
+        vault.update(data, key, vault.revision(today, body, journal, ["journal"]))
+        if self.commit(data):
+            self.show_page(key)
+            self.set_editing(True)
+
+    def export_pdf(self):
+        if not self.current:
+            return
+        if self.password and message(self, "The PDF will not be encrypted. Continue?",
+                                     B.Yes | B.Cancel) != B.Yes:
+            return
+        title = self.title.text().strip() or "Page"
+        suggested = re.sub(r'[\\/:*?"<>|]', "-", title) + ".pdf"
+        path = target(self, "Export page as PDF", PDF, suggested)
+        if path:
+            try:
+                export_pdf(path, title, self.editor.source(), self.editor.images.data)
+                vault.require(path.stat().st_size > 0, "Nothing was written.")
+            except (OSError, ValueError) as exc:
+                message(self, f"PDF export failed: {exc}")
+            else:
+                self.statusBar().showMessage(f"Exported {path}")
+
+    def page_preview(self, key):
+        page = self.data["pages"].get(key)
+        if not page:
+            return ""
+        text = plain_text(page["body"])
+        text = text[:300] + "…" if len(text) > 300 else text
+        return f"<p><b>{html.escape(page['title'])}</b></p><p>{html.escape(text) or '<i>Empty page</i>'}</p>"
 
     def upload(self, attach=True, names=None):
         if not self.leave():
@@ -1159,7 +1490,7 @@ def escape_label(label):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    app.setStyle(appearance.Style())
     app.setApplicationName("Personal wiki")
     window = Wiki()
     window.show()

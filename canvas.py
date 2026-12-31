@@ -4,30 +4,46 @@ import re
 
 BLOCK = re.compile(r"^```wiki-canvas[ \t]*\r?\n(.*?)\r?\n```[ \t\r]*$", re.MULTILINE | re.DOTALL)
 LIMIT = 100000
-_FIELDS = {"pen": {"points"}, "arrow": {"points"}, "rect": {"x", "y", "w", "h"},
-           "ellipse": {"x", "y", "w", "h"}, "card": {"x", "y", "text"}}
+_BOX = {"x", "y", "w", "h"}
+# Required and optional fields of each item type.
+_FIELDS = {"pen": ({"points"}, set()), "arrow": ({"points"}, {"from", "to"}),
+           "rect": (_BOX, {"id", "text"}), "ellipse": (_BOX, {"id", "text"}),
+           "card": ({"x", "y", "text"}, {"id", "w", "link"})}
+_OPTIONAL = {"id": "[0-9a-f]{1,32}", "from": "[0-9a-f]{1,32}", "to": "[0-9a-f]{1,32}",
+             "link": "wiki:[0-9a-f]{32}"}
 
 
 def _number(value):
     return type(value) in (int, float) and abs(value) <= LIMIT
 
 
+def _text(value):
+    return isinstance(value, str) and len(value) <= 4000
+
+
 def _valid(item):
     if not isinstance(item, dict) or item.get("type") not in _FIELDS:
         return False
     kind = item["type"]
-    if set(item) != {"type", "color", *_FIELDS[kind]}:
+    required, optional = _FIELDS[kind]
+    fields = set(item) - {"type", "color"}
+    if not ("color" in item and required <= fields <= required | optional):
         return False
     if not (isinstance(item["color"], str) and re.fullmatch("#[0-9a-f]{6}", item["color"])):
+        return False
+    for name in fields & set(_OPTIONAL):
+        if not (isinstance(item[name], str) and re.fullmatch(_OPTIONAL[name], item[name])):
+            return False
+    if "text" in fields and not _text(item["text"]):
         return False
     if "points" in item:
         points = item["points"]
         return (isinstance(points, list) and (len(points) == 2 if kind == "arrow" else 1 <= len(points) <= 20000)
                 and all(isinstance(p, list) and len(p) == 2 and all(map(_number, p)) for p in points))
     if kind == "card":
-        return (_number(item["x"]) and _number(item["y"])
-                and isinstance(item["text"], str) and len(item["text"]) <= 4000)
-    return all(_number(item[name]) for name in _FIELDS[kind])
+        width = item.get("w", 240)
+        return _number(item["x"]) and _number(item["y"]) and _number(width) and 80 <= width <= 2000
+    return all(_number(item[name]) for name in _BOX)
 
 
 def load(text):
@@ -57,12 +73,12 @@ def put(text, items):
 
 
 def searchable(text):
-    """Page text for search: card labels instead of drawing coordinates."""
+    """Page text for search: card and shape labels instead of drawing coordinates."""
     try:
         items = load(text)
     except ValueError:
         return text
     if items is None:
         return text
-    labels = "\n".join(item["text"] for item in items if item["type"] == "card")
+    labels = "\n".join(item["text"] for item in items if item.get("text"))
     return BLOCK.sub(lambda match: labels, text, count=1)

@@ -2,12 +2,14 @@
 
 import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from threading import Event, current_thread, main_thread
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QSettings, Qt, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
@@ -25,6 +27,10 @@ class ServicesTest(unittest.TestCase):
         self.keys = self.enterContext(patch.object(s, "keyring"))
         self.keys.get_password.return_value = "saved-key"
         self.review = self.enterContext(patch.object(s, "_review", return_value=True))
+        # AI preferences go to a throwaway file, never the real ones.
+        self.settings_file = str(Path(self.enterContext(TemporaryDirectory())) / "ai.ini")
+        self.enterContext(patch.object(s.ai_settings, "preferences",
+                                       side_effect=lambda: QSettings(self.settings_file, QSettings.Format.IniFormat)))
 
     def respond(self, data):
         response = self.request.return_value.__enter__.return_value
@@ -212,6 +218,107 @@ class ServicesTest(unittest.TestCase):
         self.assertFalse(dialog.approve.isEnabled())
         self.assertTrue(dialog.panel.isEnabled())
         self.assertIsNone(dialog.value)
+        self.assertFalse(dialog.details.isHidden())
+        self.assertIn("RuntimeError", dialog.report)
+        self.assertNotIn("secret", dialog.report)
+        self.assertNotIn("paragraph", dialog.report)
+
+    def test_debug_details_explain_a_rejected_request_without_the_key(self):
+        dialog = s._Assistant(None, "paragraph", {})
+        dialog.provider.setCurrentText("Gemini")
+        dialog.model.setText("wrong-model")
+        dialog.key.setText("my-private-key")
+        response = self.request.return_value.__enter__.return_value
+        response.status_code, response.reason = 404, "Not Found"
+        response.iter_content.return_value = [json.dumps(
+            [{"error": {"message": "models/wrong-model is not found for my-private-key"}}]).encode()]
+        dialog.send()
+        self.wait(dialog)
+        for expected in ("Provider: Gemini", "Model ID: wrong-model", "HTTP 404 Not Found",
+                         "models/wrong-model is not found for [key]", "model ID was not found"):
+            self.assertIn(expected, dialog.report)
+        self.assertNotIn("my-private-key", dialog.report)
+        with patch.object(s.QDialog, "exec", return_value=0):
+            dialog.details.click()
+        self.respond({"choices": [{"message": {"content": "Answer"}}]})
+        dialog.send()
+        self.wait(dialog)
+        self.assertTrue(dialog.details.isHidden())
+        self.assertEqual(self.request.call_args.kwargs["timeout"], (5, 180))  # searches keep 45 seconds
+
+    def test_debug_details_cover_missing_key_and_connection_failures(self):
+        dialog = s._Assistant(None, "paragraph", {})
+        dialog.provider.setCurrentText("OpenAI")
+        dialog.model.setText("model")
+        self.keys.get_password.return_value = None
+        dialog.send()
+        self.wait(dialog)
+        self.assertIn("No API key to send", dialog.report)
+        self.request.assert_not_called()
+        dialog.key.setText("sk-abcdefgh12345")
+        self.request.side_effect = s.requests.ConnectionError("refused ?key=sk-abcdefgh12345")
+        dialog.send()
+        self.wait(dialog)
+        self.assertIn("could not be reached", dialog.report)
+        self.assertIn("ConnectionError: refused ?key=[key]", dialog.report)
+
+    def test_settings_shape_the_request_and_model_is_remembered_without_the_key(self):
+        settings = s.ai_settings.SettingsDialog(None)
+        settings.instructions.setPlainText("Reply in French.")
+        settings.quick.setPlainText("Translate this.\n\nShorten this.")
+        settings.effort.setCurrentIndex(settings.effort.findData("low"))
+        settings.length.setValue(500)
+        settings.wait.setValue(300)
+        settings.creativity.setValue(0.0)
+        settings.history.setChecked(False)
+        settings.label.setChecked(False)
+        settings.save()
+
+        dialog = s._Assistant(None, "paragraph", {})
+        self.assertEqual([dialog.quick.itemText(i) for i in range(dialog.quick.count())],
+                         ["Translate this.", "Shorten this."])
+        dialog.quick.setCurrentIndex(1)
+        dialog.use_quick()
+        self.assertEqual(dialog.question.text(), "Shorten this.")
+        dialog.provider.setCurrentText("Gemini")
+        dialog.model.setText("my-model")
+        dialog.key.setText("private-key")
+        self.respond({"choices": [{"message": {"content": "Bonjour"}, "finish_reason": "length"}]})
+        for question in ("first", "second"):
+            dialog.question.setText(question)
+            dialog.send()
+            self.wait(dialog)
+        sent = self.request.call_args.kwargs
+        payload = sent["json"]
+        self.assertEqual((payload["reasoning_effort"], payload["max_completion_tokens"], payload["temperature"]),
+                         ("low", 500, 0.0))
+        self.assertEqual([m["role"] for m in payload["messages"]], ["system", "user"])
+        self.assertEqual(payload["messages"][0]["content"], "Reply in French.")
+        self.assertEqual(sent["timeout"], (5, 300))
+        self.assertIn("thinking effort low", self.review.call_args.args[2])
+        self.assertIn("cut off", dialog.status.text())
+        self.assertIn("AI draft", dialog.draft.toPlainText())
+        dialog.insert()
+        self.assertEqual(dialog.value, "Bonjour")
+
+        again = s._Assistant(None, "", {})
+        self.assertEqual((again.provider.currentText(), again.model.text()), ("Gemini", "my-model"))
+        self.assertNotIn("private-key", Path(self.settings_file).read_text())
+
+        restored = s.ai_settings.SettingsDialog(None)
+        restored.show_values(s.ai_settings.DEFAULTS)
+        restored.save()
+        self.assertEqual(s.ai_settings.load(), s.ai_settings.DEFAULTS)
+
+    def test_defaults_send_no_extra_options_and_an_empty_cut_off_reply_is_explained(self):
+        dialog = s._Assistant(None, "paragraph", {})
+        dialog.provider.setCurrentText("OpenAI")
+        dialog.model.setText("model")
+        self.respond({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+        dialog.send()
+        self.wait(dialog)
+        self.assertEqual(set(self.request.call_args.kwargs["json"]), {"model", "messages"})
+        self.assertIn("cut off before any text", dialog.report)
 
     def test_public_cancel_is_offline(self):
         def cancel():
